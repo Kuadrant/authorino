@@ -1,6 +1,6 @@
 module github.com/kuadrant/authorino
 
-go 1.27.3
+go 1.27.4
 
 require (
 	github.com/authzed/authzed-go v0.7.0
