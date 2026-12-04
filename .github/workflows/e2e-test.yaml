@@ -20,7 +20,7 @@ jobs:
         authconfig_version: [v1beta3]
     runs-on: ${{ matrix.platform }}
     env:
-      GOTOOLCHAIN: go1.27.3
+      GOTOOLCHAIN: go1.27.4
     defaults:
       run:
         shell: bash
