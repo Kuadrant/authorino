@@ -83,6 +83,32 @@ func TestPrecompileRegex(t *testing.T) {
 	}
 }
 
+func TestMaxPrecompiledRegexSize(t *testing.T) {
+	defaultSize := MaxPrecompiledRegexSize
+	t.Cleanup(func() { MaxPrecompiledRegexSize = defaultSize })
+
+	const dnsLabel = `^[a-z0-9]{1,63}$` // 190 units
+	for _, tc := range []struct {
+		size    int
+		pattern string
+		want    bool
+	}{
+		{defaultSize, dnsLabel, false},
+		{190, dnsLabel, true},
+		{0, `^system:`, false},
+	} {
+		MaxPrecompiledRegexSize = tc.size
+		re, err := precompileRegex(tc.pattern)
+		assert.NilError(t, err)
+		assert.Equal(t, re != nil, tc.want, "limit %d, %s", tc.size, tc.pattern)
+	}
+
+	// A pattern that doesn't parse fails whatever the limit.
+	MaxPrecompiledRegexSize = 0
+	_, err := precompileRegex(`[`)
+	assert.Error(t, err, "error parsing regexp: missing closing ]: `[`")
+}
+
 func TestMatchesCompilesConstantPatternOnce(t *testing.T) {
 	authJSON := `{"auth":{"identity":{"username":"john"}}}`
 	allocs := func(source string) float64 {
@@ -98,10 +124,17 @@ func TestMatchesCompilesConstantPatternOnce(t *testing.T) {
 
 	overLimit := allocs(`auth.identity.username.matches('^[a-z0-9]{1,63}$')`)
 	assert.Assert(t, overLimit > baseline+20, "%v allocations, %v without matches()", overLimit, baseline)
+
+	// The limit in effect when the expression is compiled applies.
+	defaultSize := MaxPrecompiledRegexSize
+	t.Cleanup(func() { MaxPrecompiledRegexSize = defaultSize })
+	MaxPrecompiledRegexSize = 190
+	raisedLimit := allocs(`auth.identity.username.matches('^[a-z0-9]{1,63}$')`)
+	assert.Assert(t, raisedLimit <= baseline+2, "%v allocations, %v without matches()", raisedLimit, baseline)
 }
 
-// TestPrecompiledRegexMemory checks what the costliest pattern shapes known to us hold at
-// maxPrecompiledRegexSize. Go's onepass program for anchored patterns grows quadratically with
+// TestPrecompiledRegexMemory checks what the costliest pattern shapes known to us hold at the
+// default MaxPrecompiledRegexSize. Go's onepass program for anchored patterns grows quadratically with
 // alternation branches and their class ranges, so those shapes come first.
 func TestPrecompiledRegexMemory(t *testing.T) {
 	const maxHeld = 96 << 10
@@ -137,7 +170,7 @@ func TestPrecompiledRegexMemory(t *testing.T) {
 			k := 1
 			for ; k < 1000 && precompiled(t, pattern(k+1)); k++ {
 			}
-			assert.Assert(t, k < 1000, "shape never reaches maxPrecompiledRegexSize")
+			assert.Assert(t, k < 1000, "shape never reaches MaxPrecompiledRegexSize")
 			largest := pattern(k)
 			assert.Assert(t, precompiled(t, largest))
 

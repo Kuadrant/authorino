@@ -35,6 +35,7 @@ import (
 	"github.com/kuadrant/authorino/api/v1beta3"
 	"github.com/kuadrant/authorino/controllers"
 	"github.com/kuadrant/authorino/pkg/evaluators"
+	"github.com/kuadrant/authorino/pkg/expressions/cel"
 	"github.com/kuadrant/authorino/pkg/health"
 	"github.com/kuadrant/authorino/pkg/index"
 	"github.com/kuadrant/authorino/pkg/log"
@@ -127,6 +128,7 @@ type authServerOptions struct {
 	oidcTLSMaxVersion              string
 	oidcTLSCipherSuites            []string
 	evaluatorCacheSize             int
+	maxPrecompiledRegexSize        int
 	deepMetricsEnabled             bool
 	webhookServicePort             int
 	enableLeaderElection           bool
@@ -203,6 +205,7 @@ func authServerCmd(opts *authServerOptions) *cobra.Command {
 	cmd.PersistentFlags().StringVar(&opts.oidcTLSMaxVersion, "oidc-tls-max-version", utils.EnvVar("OIDC_TLS_MAX_VERSION", ""), "Maximum TLS version for the OIDC Discovery server (1.0, 1.1, 1.2, 1.3)")
 	cmd.PersistentFlags().StringSliceVar(&opts.oidcTLSCipherSuites, "oidc-tls-cipher-suites", utils.EnvVarStringSlice("OIDC_TLS_CIPHER_SUITES", ","), "Comma-separated list of TLS cipher suites (IANA names) for the OIDC Discovery server")
 	cmd.PersistentFlags().IntVar(&opts.evaluatorCacheSize, "evaluator-cache-size", utils.EnvVar("EVALUATOR_CACHE_SIZE", 1), "Cache size of each Authorino evaluator if enabled in the AuthConfig - in megabytes")
+	cmd.PersistentFlags().IntVar(&opts.maxPrecompiledRegexSize, "max-precompiled-regex-size", utils.EnvVar("MAX_PRECOMPILED_REGEX_SIZE", cel.MaxPrecompiledRegexSize), "Largest string-literal pattern of a CEL matches() call that is compiled once instead of on every evaluation - in estimated regular expression instructions, each character-class range counting half; 0 compiles every pattern on evaluation")
 	cmd.PersistentFlags().BoolVar(&opts.enableLoggingFields, "enable-logging-fields", utils.EnvVar("ENABLE_LOGGING_FIELDS", false), "Enable configurable logging fields from filter metadata in authorization decision logs")
 	cmd.PersistentFlags().IntVar(&opts.loggingFieldsMaxValueBytes, "logging-fields-max-value-bytes", utils.EnvVar("LOGGING_FIELDS_MAX_VALUE_BYTES", 1024), "Maximum length in bytes for logging field values; 0 disables truncation")
 	cmd.PersistentFlags().BoolVar(&opts.deepMetricsEnabled, "deep-metrics-enabled", utils.EnvVar("DEEP_METRICS_ENABLED", false), "Enable deep metrics at the level of each evaluator when requested in the AuthConfig, exported by the metrics server")
@@ -274,6 +277,7 @@ func runAuthorizationServer(cmd *cobra.Command, _ []string) {
 
 	// global options
 	evaluators.EvaluatorCacheSize = opts.evaluatorCacheSize
+	cel.MaxPrecompiledRegexSize = opts.maxPrecompiledRegexSize
 	metrics.DeepMetricsEnabled = opts.deepMetricsEnabled
 
 	// creates the index of authconfigs
