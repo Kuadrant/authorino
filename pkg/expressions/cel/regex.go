@@ -12,11 +12,15 @@ import (
 	"github.com/google/cel-go/interpreter"
 )
 
-// maxPrecompiledRegexSize bounds, in regexProgramSize units, the constant patterns compiled into a
-// program. It admits common validation patterns such as UUIDs, IPv4 addresses, semver and
-// allowlists. A pattern under it holds at most about 76 KB (TestPrecompiledRegexMemory), while any
-// expression already holds about 55 KiB for its CEL environment.
-const maxPrecompiledRegexSize = 128
+// MaxPrecompiledRegexSize is the largest string-literal `matches()` pattern that is compiled once,
+// with its expression, rather than on every evaluation. The size estimates the instructions of the
+// compiled regular expression, counting each character-class range as half; zero or less compiles
+// every pattern on evaluation. Set it before any expression is compiled.
+//
+// The default admits common validation patterns such as UUIDs, IPv4 addresses, semver and
+// allowlists. The memory a pattern holds grows faster than its size: the costliest shapes known to
+// us hold about 76 KB at the default (TestPrecompiledRegexMemory) and 262 KB at 256.
+var MaxPrecompiledRegexSize = 128
 
 // matchesPatternArg is the argument of a `matches()` call that holds the pattern, in both the
 // `x.matches(p)` and `matches(x, p)` forms.
@@ -28,7 +32,7 @@ const maxQuotedPatternRunes = 32
 
 // matchesRegexOptimization compiles small string-literal `matches()` patterns once, when the program
 // is built, instead of on every evaluation. A literal pattern that doesn't compile fails the build,
-// whatever its size. A pattern over maxPrecompiledRegexSize, or one that isn't a literal, keeps the
+// whatever its size. A pattern over MaxPrecompiledRegexSize, or one that isn't a literal, keeps the
 // standard overload, which compiles it on every evaluation.
 //
 // It's used instead of interpreter.MatchesRegexOptimization, which keeps patterns of any size,
@@ -62,14 +66,14 @@ var matchesRegexOptimization = &interpreter.RegexOptimization{
 	},
 }
 
-// precompileRegex returns the compiled pattern, nil if it's over maxPrecompiledRegexSize, or the
+// precompileRegex returns the compiled pattern, nil if it's over MaxPrecompiledRegexSize, or the
 // error if it doesn't parse.
 func precompileRegex(pattern string) (*regexp.Regexp, error) {
 	parsed, err := syntax.Parse(pattern, syntax.Perl)
 	if err != nil {
 		return nil, err
 	}
-	if regexProgramSize(parsed) > maxPrecompiledRegexSize {
+	if regexProgramSize(parsed) > int64(MaxPrecompiledRegexSize) {
 		return nil, nil
 	}
 	return regexp.Compile(pattern)
