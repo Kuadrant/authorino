@@ -86,6 +86,8 @@ The most common applications of `expression` are for building dynamic URLs and r
 
 Use `predicate` for expressions that return a boolean value, such as in [`when`](#common-feature-conditions-when) conditions and pattern-matching authorization rules.
 
+String-literal patterns of `matches()` calls, such as `request.path.matches('^/admin(/.*)?$')`, are checked when the AuthConfig is reconciled: a pattern that isn't valid [Go regular expression syntax](https://pkg.go.dev/regexp/syntax) makes the AuthConfig invalid. Patterns that aren't literals, e.g. built from the request, are checked when they're evaluated.
+
 ## Identity verification & authentication features ([`authentication`](https://pkg.go.dev/github.com/kuadrant/authorino/api/v1beta3?utm_source=gopls#AuthenticationSpec))
 
 ### API key ([`authentication.apiKey`](https://pkg.go.dev/github.com/kuadrant/authorino/api/v1beta3?utm_source=gopls#ApiKeyAuthenticationSpec))

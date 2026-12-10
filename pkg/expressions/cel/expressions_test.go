@@ -122,20 +122,34 @@ func TestMatches(t *testing.T) {
 		})
 	}
 
-	t.Run("broken literal pattern fails at evaluation", func(t *testing.T) {
-		predicate, err := NewPredicate(`auth.identity.username.matches('[')`)
-		assert.NilError(t, err)
+	// A literal pattern that doesn't compile fails the expression, even where evaluation wouldn't
+	// reach it, and the error points at the pattern.
+	for _, tc := range []struct {
+		name   string
+		source string
+		want   string
+	}{
+		{"broken literal pattern", `auth.identity.username.matches('[')`, "ERROR: <input>:1:32: error parsing regexp: missing closing ]: `[`"},
+		{"broken literal pattern in global form", `matches(auth.identity.username, '[')`, "ERROR: <input>:1:33: error parsing regexp: missing closing ]: `[`"},
+		{"broken literal pattern where the other operand decides", `auth.identity.username == 'john' || auth.identity.username.matches('[')`, "ERROR: <input>:1:68: error parsing regexp: missing closing ]: `[`"},
+		{"broken literal pattern in a comprehension", `[auth.identity.name].exists(n, n.matches('a++'))`, "ERROR: <input>:1:42: error parsing regexp: invalid nested repetition operator: `++`"},
+		{"broken literal pattern on a later line", "auth.identity.username == 'john' ||\n  auth.identity.username.matches('[')", "ERROR: <input>:2:34: error parsing regexp: missing closing ]: `[`"},
+		{"broken literal pattern over the size limit", `auth.identity.username.matches('(^[a-z0-9]{1,63}$')`, "ERROR: <input>:1:32: error parsing regexp: missing closing ): `(^[a-z0-9]{1,63}$`"},
+		{"long broken literal pattern", `auth.identity.username.matches('(` + strings.Repeat("a", 100) + `')`, "ERROR: <input>:1:32: error parsing regexp: missing closing ): `(" + strings.Repeat("a", 31) + "...`"},
+	} {
+		t.Run(tc.name+" fails at compile", func(t *testing.T) {
+			_, err := NewPredicate(tc.source)
+			assert.Assert(t, err != nil)
+			firstLine, _, _ := strings.Cut(err.Error(), "\n")
+			assert.Equal(t, firstLine, tc.want)
+		})
+	}
 
-		_, err = predicate.Matches(authJSON)
-		assert.Error(t, err, "error parsing regexp: missing closing ]: `[`")
-
-		// As with the standard overload, the error is absorbed where the other operand decides.
-		predicate, err = NewPredicate(`auth.identity.username == 'john' || auth.identity.username.matches('[')`)
-		assert.NilError(t, err)
-
-		got, err := predicate.Matches(authJSON)
-		assert.NilError(t, err)
-		assert.Equal(t, got, true)
+	t.Run("broken literal pattern error shows the source", func(t *testing.T) {
+		_, err := NewPredicate(`auth.identity.username.matches('[')`)
+		assert.Error(t, err, "ERROR: <input>:1:32: error parsing regexp: missing closing ]: `[`\n"+
+			" | auth.identity.username.matches('[')\n"+
+			" | ...............................^")
 	})
 
 	t.Run("broken pattern from input fails at evaluation", func(t *testing.T) {

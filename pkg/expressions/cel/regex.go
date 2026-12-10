@@ -1,6 +1,8 @@
 package cel
 
 import (
+	"errors"
+	"fmt"
 	"regexp"
 	"regexp/syntax"
 
@@ -16,20 +18,32 @@ import (
 // expression already holds about 55 KiB for its CEL environment.
 const maxPrecompiledRegexSize = 128
 
-// matchesRegexOptimization compiles small constant `matches()` patterns once, when the program is
-// built, instead of on every evaluation. A pattern that is over maxPrecompiledRegexSize, doesn't
-// compile or isn't constant keeps the standard overload, which compiles it and reports its errors on
-// every evaluation.
+// matchesPatternArg is the argument of a `matches()` call that holds the pattern, in both the
+// `x.matches(p)` and `matches(x, p)` forms.
+const matchesPatternArg = 1
+
+// maxQuotedPatternRunes bounds how much of an invalid pattern an error quotes. Go quotes the rest of
+// the pattern for some errors, e.g. a missing `)`, and the error position already points at it.
+const maxQuotedPatternRunes = 32
+
+// matchesRegexOptimization compiles small string-literal `matches()` patterns once, when the program
+// is built, instead of on every evaluation. A literal pattern that doesn't compile fails the build,
+// whatever its size. A pattern over maxPrecompiledRegexSize, or one that isn't a literal, keeps the
+// standard overload, which compiles it on every evaluation.
 //
-// It's used instead of interpreter.MatchesRegexOptimization, which keeps patterns of any size, fails
-// the program build on a broken pattern, and accepts any receiver whose Value() is a Go string.
-// Optional and type values unwrap to strings there, so `dyn(request.headers.?user).matches('^adm')`
-// would match where the standard overload returns an error.
+// It's used instead of interpreter.MatchesRegexOptimization, which keeps patterns of any size,
+// reports an invalid one without its position, and accepts any receiver whose Value() is a Go
+// string. Optional and type values unwrap to strings there, so
+// `dyn(request.headers.?user).matches('^adm')` would match where the standard overload returns an
+// error.
 var matchesRegexOptimization = &interpreter.RegexOptimization{
 	Function:   "matches",
-	RegexIndex: 1,
+	RegexIndex: matchesPatternArg,
 	Factory: func(call interpreter.InterpretableCall, pattern string) (interpreter.InterpretableCall, error) {
-		re := precompileRegex(pattern)
+		re, err := precompileRegex(pattern)
+		if err != nil {
+			return nil, &invalidPatternError{id: call.Args()[matchesPatternArg].ID(), err: err}
+		}
 		if re == nil {
 			return call, nil
 		}
@@ -48,18 +62,40 @@ var matchesRegexOptimization = &interpreter.RegexOptimization{
 	},
 }
 
-// precompileRegex returns the compiled pattern, or nil if it's over maxPrecompiledRegexSize or
-// doesn't compile.
-func precompileRegex(pattern string) *regexp.Regexp {
+// precompileRegex returns the compiled pattern, nil if it's over maxPrecompiledRegexSize, or the
+// error if it doesn't parse.
+func precompileRegex(pattern string) (*regexp.Regexp, error) {
 	parsed, err := syntax.Parse(pattern, syntax.Perl)
-	if err != nil || regexProgramSize(parsed) > maxPrecompiledRegexSize {
-		return nil
-	}
-	re, err := regexp.Compile(pattern)
 	if err != nil {
-		return nil
+		return nil, err
 	}
-	return re
+	if regexProgramSize(parsed) > maxPrecompiledRegexSize {
+		return nil, nil
+	}
+	return regexp.Compile(pattern)
+}
+
+// invalidPatternError is a string-literal `matches()` pattern that doesn't compile. Compile reports it
+// at the position of the literal, the way CEL reports its own compile errors.
+type invalidPatternError struct {
+	id  int64
+	err error
+}
+
+func (e *invalidPatternError) Error() string {
+	syntaxErr, ok := errors.AsType[*syntax.Error](e.err)
+	if !ok {
+		return e.err.Error()
+	}
+	expr := syntaxErr.Expr
+	if runes := []rune(expr); len(runes) > maxQuotedPatternRunes {
+		expr = string(runes[:maxQuotedPatternRunes]) + "..."
+	}
+	return fmt.Sprintf("error parsing regexp: %s: `%s`", syntaxErr.Code, expr)
+}
+
+func (e *invalidPatternError) Unwrap() error {
+	return e.err
 }
 
 // regexProgramSize is an upper bound on the instruction count of the compiled program, from calcSize

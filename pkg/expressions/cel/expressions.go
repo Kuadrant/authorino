@@ -1,11 +1,13 @@
 package cel
 
 import (
+	"errors"
 	"fmt"
 	"reflect"
 	"sync"
 
 	"github.com/google/cel-go/cel"
+	"github.com/google/cel-go/common"
 	"github.com/google/cel-go/common/types/ref"
 	"github.com/google/cel-go/ext"
 	"github.com/tidwall/gjson"
@@ -126,11 +128,18 @@ func Compile(expression string, expectedType *cel.Type) (cel.Program, error) {
 		}
 	}
 
-	// Small constant `matches()` patterns are compiled here, once, instead of on every evaluation.
+	// String-literal `matches()` patterns are compiled here: small ones once, instead of on every
+	// evaluation, and an invalid one rejects the expression, so an AuthConfig that holds it is invalid
+	// rather than erroring wherever the pattern is evaluated.
 	//
 	// Don't enable cel.OptOptimize: it appends cel-go's own MatchesRegexOptimization, which replaces
 	// this one (see matchesRegexOptimization).
 	program, err := env.Program(checked, cel.OptimizeRegex(matchesRegexOptimization))
+	if patternErr, ok := errors.AsType[*invalidPatternError](err); ok {
+		issues := cel.NewIssuesWithSourceInfo(common.NewErrors(checked.Source()), checked.NativeRep().SourceInfo())
+		issues.ReportErrorAtID(patternErr.id, "%s", patternErr)
+		return nil, issues.Err()
+	}
 	if err != nil {
 		return nil, err
 	}
