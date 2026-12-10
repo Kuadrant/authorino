@@ -85,6 +85,23 @@ func TestGetCredentialsFromAuthHeaderSuccess(t *testing.T) {
 	assert.Check(t, cred == "DasUberApiKey")
 }
 
+func TestGetCredentialsFromAuthHeaderSchemeIsCaseInsensitive(t *testing.T) {
+	authCredentials := AuthCredential{
+		KeySelector: "Bearer",
+		In:          "authorization_header",
+	}
+
+	for _, header := range []string{"bearer my-token", "BEARER my-token", "Bearer my-token"} {
+		httpReq := envoyServiceAuthV3.AttributeContext_HttpRequest{
+			Headers: map[string]string{"authorization": header},
+		}
+		cred, err := authCredentials.GetCredentialsFromReq(&httpReq)
+
+		assert.NilError(t, err, header)
+		assert.Equal(t, cred, "my-token", header)
+	}
+}
+
 func TestGetCredentialsFromAuthHeaderFail(t *testing.T) {
 	var httpReq = envoyServiceAuthV3.AttributeContext_HttpRequest{
 		Headers: map[string]string{"authorization": "X-API-KEY DasUberApiKey"},
