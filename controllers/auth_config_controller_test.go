@@ -18,6 +18,7 @@ import (
 
 	"go.uber.org/mock/gomock"
 	"gotest.tools/assert"
+	"gotest.tools/assert/cmp"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -173,6 +174,28 @@ func TestReconcileAuthConfigOk(t *testing.T) {
 	idConfig, _ := config.IdentityConfigs[0].(*evaluators.IdentityConfig)
 	assert.Equal(t, idConfig.ExtendedProperties[0].Name, "source")
 	// TODO(@guicassolato): assert other fields of the AuthConfig
+}
+
+func TestReconcileAuthConfigWithBrokenLiteralPattern(t *testing.T) {
+	authConfigIndex := index.NewIndex()
+	authConfig := newTestAuthConfig(map[string]string{})
+	authConfig.Spec.Conditions = []api.PatternExpressionOrRef{
+		{CelPredicate: api.CelPredicate{Predicate: `request.path.matches('^/admin(?!/public)')`}},
+	}
+	authConfigName := types.NamespacedName{Name: authConfig.Name, Namespace: authConfig.Namespace}
+	secret := newTestOAuthClientSecret()
+	client := newTestK8sClient(&authConfig, &secret)
+	reconciler := newTestAuthConfigReconciler(client, authConfigIndex)
+
+	_, err := reconciler.Reconcile(t.Context(), reconcile.Request{NamespacedName: authConfigName})
+
+	const want = "ERROR: <input>:1:22: error parsing regexp: invalid or unsupported Perl syntax: `(?!`"
+	assert.ErrorContains(t, err, want)
+	status, found := reconciler.StatusReport.Get(authConfigName.String())
+	assert.Assert(t, found)
+	assert.Equal(t, status.Reason, api.StatusReasonInvalidResource)
+	assert.Assert(t, cmp.Contains(status.Message, want))
+	assert.Check(t, authConfigIndex.Get("echo-api") == nil)
 }
 
 func TestMissingRequiredSecret(t *testing.T) {

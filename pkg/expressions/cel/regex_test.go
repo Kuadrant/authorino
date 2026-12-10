@@ -57,18 +57,28 @@ func TestPrecompileRegex(t *testing.T) {
 	for _, tc := range []struct {
 		pattern string
 		want    bool
+		wantErr string
 	}{
-		{`^system:`, true},
-		{`a{128}`, true},
-		{`a{129}`, false},
-		{`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`, true},
-		{`^[a-z0-9]{1,63}$`, false},
-		{`^\pL{1,64}$`, false},
-		{`[`, false},
-		{`a++`, false},
+		{pattern: `^system:`, want: true},
+		{pattern: `a{128}`, want: true},
+		{pattern: `a{129}`},
+		{pattern: `^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`, want: true},
+		{pattern: `^[a-z0-9]{1,63}$`},
+		{pattern: `^\pL{1,64}$`},
+		{pattern: `[`, wantErr: "error parsing regexp: missing closing ]: `[`"},
+		{pattern: `a++`, wantErr: "error parsing regexp: invalid nested repetition operator: `++`"},
+		{pattern: `a{1001}`, wantErr: "error parsing regexp: invalid repeat count: `{1001}`"},
+		// Over the size limit if it parsed.
+		{pattern: `(^[a-z0-9]{1,63}$`, wantErr: "error parsing regexp: missing closing ): `(^[a-z0-9]{1,63}$`"},
 	} {
 		t.Run(tc.pattern, func(t *testing.T) {
-			assert.Equal(t, precompileRegex(tc.pattern) != nil, tc.want)
+			re, err := precompileRegex(tc.pattern)
+			if tc.wantErr != "" {
+				assert.Error(t, err, tc.wantErr)
+				return
+			}
+			assert.NilError(t, err)
+			assert.Equal(t, re != nil, tc.want)
 		})
 	}
 }
@@ -125,11 +135,11 @@ func TestPrecompiledRegexMemory(t *testing.T) {
 			pattern := tc.pattern
 			// The largest pattern of this shape that is still precompiled.
 			k := 1
-			for ; k < 1000 && precompileRegex(pattern(k+1)) != nil; k++ {
+			for ; k < 1000 && precompiled(t, pattern(k+1)); k++ {
 			}
 			assert.Assert(t, k < 1000, "shape never reaches maxPrecompiledRegexSize")
 			largest := pattern(k)
-			assert.Assert(t, precompileRegex(largest) != nil)
+			assert.Assert(t, precompiled(t, largest))
 
 			parsed, err := syntax.Parse(largest, syntax.Perl)
 			assert.NilError(t, err)
@@ -138,6 +148,13 @@ func TestPrecompiledRegexMemory(t *testing.T) {
 			assert.Assert(t, held <= maxHeld, "%s holds %d B", largest, held)
 		})
 	}
+}
+
+func precompiled(t *testing.T, pattern string) bool {
+	t.Helper()
+	re, err := precompileRegex(pattern)
+	assert.NilError(t, err)
+	return re != nil
 }
 
 // heldBytes is the heap a compiled pattern holds, averaged over many copies.
