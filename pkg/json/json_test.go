@@ -76,6 +76,8 @@ func TestJSONValueResolveFor(t *testing.T) {
 	assert.Equal(t, value.resolveForSafe(jsonData), nil)
 	value = JSONValue{Pattern: `auth.identity.email.@extract:{"sep":"@","pos":2}`}
 	assert.Equal(t, value.resolveForSafe(jsonData), nil)
+	value = JSONValue{Pattern: `auth.identity.email.@extract:{"sep":"@","pos":-18446744073709551615}`}
+	assert.Equal(t, value.resolveForSafe(jsonData), nil)
 }
 
 func TestIsTemplate(t *testing.T) {
@@ -215,12 +217,31 @@ func TestExtractJSONStr(t *testing.T) {
 
 	assert.Equal(t, gjson.Get(jsonData, `auth.identity.serviceaccount.long-name.@extract`).String(), "SA")
 	assert.Equal(t, gjson.Get(jsonData, `auth.identity.serviceaccount.long-name.@extract:{"pos":0}`).String(), "SA")
-	assert.Equal(t, gjson.Get(jsonData, `auth.identity.serviceaccount.long-name.@extract:{"pos":8}`).String(), "")
-	// out-of-range positions — negative or past the end — resolve to null, never panic
-	assert.Equal(t, gjson.Get(jsonData, `auth.identity.serviceaccount.long-name.@extract:{"pos":-1}`).String(), "")
-	assert.Equal(t, gjson.Get(jsonData, `auth.identity.serviceaccount.long-name.@extract:{"pos":-100}`).String(), "")
-	assert.Equal(t, gjson.Get(jsonData, `auth.identity.serviceaccount.name.@extract:{"sep":":","pos":-1}`).String(), "")
 	assert.Equal(t, gjson.Get(jsonData, `auth.identity.serviceaccount.name.@extract:{"sep":":","pos":1}`).String(), "ns")
+
+	// out-of-range positions — past the end, negative, non-integral — resolve to null, never panic
+	outOfRange := []string{
+		`auth.identity.serviceaccount.long-name.@extract:{"pos":8}`,
+		`auth.identity.serviceaccount.long-name.@extract:{"pos":-1}`,
+		`auth.identity.serviceaccount.long-name.@extract:{"pos":-100}`,
+		`auth.identity.serviceaccount.name.@extract:{"sep":":","pos":-1}`,
+		`auth.identity.serviceaccount.name.@extract:{"sep":":","pos":1.5}`,
+		// position literals outside the int64 range would wrap onto an arbitrary index through
+		// gjson's lenient Int() parsing (e.g. -18446744073709551615 wraps to 1) — they resolve
+		// to null too
+		`auth.identity.serviceaccount.name.@extract:{"sep":":","pos":-18446744073709551615}`,
+		`auth.identity.serviceaccount.name.@extract:{"sep":":","pos":18446744073709551616}`,
+		`auth.identity.serviceaccount.name.@extract:{"sep":":","pos":9223372036854775808}`,
+	}
+	for _, pattern := range outOfRange {
+		result := gjson.Get(jsonData, pattern)
+		assert.Equal(t, result.Type, gjson.Null, pattern)
+		assert.Equal(t, result.String(), "", pattern)
+	}
+
+	// lenient positions keep their legacy behavior
+	assert.Equal(t, gjson.Get(jsonData, `auth.identity.serviceaccount.name.@extract:{"sep":":","pos":1.0}`).String(), "ns") // integral float number
+	assert.Equal(t, gjson.Get(jsonData, `auth.identity.serviceaccount.name.@extract:{"sep":":","pos":"1"}`).String(), "ns") // numeric string
 }
 
 func TestReplaceJSONStr(t *testing.T) {
