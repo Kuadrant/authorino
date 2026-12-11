@@ -6,6 +6,7 @@ import (
 	"maps"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -17,6 +18,14 @@ type Object interface {
 	GetType() string
 	GetName() string
 	MetricsEnabled() bool
+}
+
+// IsReservedLabelName reports whether labelName cannot be used as a custom prometheus label:
+// 'le' is reserved for histogram buckets (prometheus panics at metric construction when it
+// appears as a label of a histogram), and names prefixed with '__' are reserved for internal
+// use (prometheus rejects them at metric construction or collection time).
+func IsReservedLabelName(labelName string) bool {
+	return labelName == "le" || strings.HasPrefix(labelName, "__")
 }
 
 func Register(metrics ...prometheus.Collector) {
