@@ -38,6 +38,7 @@ const (
 
 	RESPONSE_MESSAGE_INVALID_REQUEST   = "Invalid request"
 	RESPONSE_MESSAGE_SERVICE_NOT_FOUND = "Service not found"
+	RESPONSE_MESSAGE_INTERNAL_ERROR    = "Internal error"
 
 	HTTP_MESSAGE_400 = "bad request"
 	HTTP_MESSAGE_404 = "not found"
@@ -55,6 +56,7 @@ var (
 		rpc.NOT_FOUND:           envoy_type.StatusCode_NotFound,
 		rpc.UNAUTHENTICATED:     envoy_type.StatusCode_Unauthorized,
 		rpc.PERMISSION_DENIED:   envoy_type.StatusCode_Forbidden,
+		rpc.INTERNAL:            envoy_type.StatusCode_InternalServerError,
 		rpc.UNAVAILABLE:         envoy_type.StatusCode_ServiceUnavailable,
 	}
 

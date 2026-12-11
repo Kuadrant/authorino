@@ -70,6 +70,12 @@ func TestJSONValueResolveFor(t *testing.T) {
 	// simple pattern passing arguments to modifier (not a template)
 	value = JSONValue{Pattern: `auth.identity.email.@extract:{"sep":"@","pos":1}`}
 	assert.Equal(t, value.resolveForSafe(jsonData), "test")
+
+	// pattern passing an out-of-range position to the modifier — resolves to null instead of panicking
+	value = JSONValue{Pattern: `auth.identity.email.@extract:{"sep":"@","pos":-1}`}
+	assert.Equal(t, value.resolveForSafe(jsonData), nil)
+	value = JSONValue{Pattern: `auth.identity.email.@extract:{"sep":"@","pos":2}`}
+	assert.Equal(t, value.resolveForSafe(jsonData), nil)
 }
 
 func TestIsTemplate(t *testing.T) {
@@ -210,6 +216,10 @@ func TestExtractJSONStr(t *testing.T) {
 	assert.Equal(t, gjson.Get(jsonData, `auth.identity.serviceaccount.long-name.@extract`).String(), "SA")
 	assert.Equal(t, gjson.Get(jsonData, `auth.identity.serviceaccount.long-name.@extract:{"pos":0}`).String(), "SA")
 	assert.Equal(t, gjson.Get(jsonData, `auth.identity.serviceaccount.long-name.@extract:{"pos":8}`).String(), "")
+	// out-of-range positions — negative or past the end — resolve to null, never panic
+	assert.Equal(t, gjson.Get(jsonData, `auth.identity.serviceaccount.long-name.@extract:{"pos":-1}`).String(), "")
+	assert.Equal(t, gjson.Get(jsonData, `auth.identity.serviceaccount.long-name.@extract:{"pos":-100}`).String(), "")
+	assert.Equal(t, gjson.Get(jsonData, `auth.identity.serviceaccount.name.@extract:{"sep":":","pos":-1}`).String(), "")
 	assert.Equal(t, gjson.Get(jsonData, `auth.identity.serviceaccount.name.@extract:{"sep":":","pos":1}`).String(), "ns")
 }
 
