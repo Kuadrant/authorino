@@ -204,16 +204,22 @@ func parseNumberLiteralPosition(raw string) int64 {
 		return 0
 	}
 
+	// cut can be extreme — e.g. an exponent of -9223372036854775808 (Atoi accepts it, at the
+	// very bottom of the int range) — so the scale arithmetic below never negates it: the
+	// bounds stays true without wrapping, instead of panicking on a negative slice index. If
+	// the subtraction itself wraps, it can only wrap up to near MaxInt, which the positive
+	// branch then rejects.
 	if cut := exp - len(fracDigits); cut < 0 {
 		// negative scale: the cut-off digits must all be zeros for the value to be an exact integer
-		if -cut > len(digits) || strings.TrimRight(digits[len(digits)+cut:], "0") != "" {
+		if len(digits)+cut < 0 || strings.TrimRight(digits[len(digits)+cut:], "0") != "" {
 			return -1
 		}
 		digits = digits[:len(digits)+cut]
 	} else if cut > 0 {
 		// positive scale: MaxInt64 has 19 digits, so longer numbers are out of range — never
-		// materialize them
-		if len(digits)+cut > 19 {
+		// materialize them. cut is checked against 19 first, so an extreme exponent (e.g.
+		// 1e9223372036854775807) can neither wrap the length check below nor reach the repeat
+		if cut > 19 || len(digits)+cut > 19 {
 			return -1
 		}
 		digits = digits + strings.Repeat("0", cut)
