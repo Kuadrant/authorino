@@ -194,7 +194,10 @@ var extractJSONStr = func(json, arg string) string {
 	str := gjson.Parse(json).String()
 	parts := strings.Split(str, sep)
 
-	if pos >= int64(len(parts)) {
+	// `pos` must point to an actual part of the split string: out-of-range positions
+	// (negative or past the end) resolve to null, rather than panicking on the index.
+	// Returned to the caller as "n", which gjson parses as null.
+	if pos < 0 || pos >= int64(len(parts)) {
 		return "n"
 	}
 

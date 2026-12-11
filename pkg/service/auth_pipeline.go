@@ -5,6 +5,7 @@ import (
 	gojson "encoding/json"
 	"fmt"
 	"maps"
+	"runtime/debug"
 	"sort"
 	"strings"
 	"sync"
@@ -168,6 +169,17 @@ func (pipeline *AuthPipeline) evaluateAuthConfigs(authConfigs []auth.AuthConfigE
 		objConfig := authConfig
 		go func() {
 			defer waitGroup.Done()
+			// A panic while evaluating an authconfig rule (e.g. a runtime error in a malicious or
+			// otherwise broken selector) must fail the request closed, never crash the auth server.
+			defer func() {
+				if r := recover(); r != nil {
+					err := fmt.Errorf("recovered from panic: %v", r)
+					pipeline.Logger.Error(err, "panic while evaluating authconfig rule", "config", objConfig, "stack", string(debug.Stack()))
+					monitorable, _ := objConfig.(metrics.Object)
+					metrics.ReportMetricWithObject(authServerEvaluatorDeniedMetric, monitorable, pipeline.evaluatorMetricLabels(monitorable))
+					*respChannel <- newEvaluationResponse(objConfig, nil, err)
+				}
+			}()
 			evaluate(objConfig, ctx, respChannel, cancel)
 		}()
 	}
@@ -459,8 +471,18 @@ func (pipeline *AuthPipeline) setCallbackObj(conf *evaluators.CallbackConfig, ob
 }
 
 // Evaluate evaluates all steps of the auth pipeline (identity → metadata → policy enforcement)
-func (pipeline *AuthPipeline) Evaluate() auth.AuthResult {
-	result := auth.AuthResult{Code: rpc.OK}
+func (pipeline *AuthPipeline) Evaluate() (result auth.AuthResult) {
+	result = auth.AuthResult{Code: rpc.OK}
+
+	// A panic while evaluating the pipeline (e.g. a runtime error in a malicious or otherwise
+	// broken selector) must fail the request closed, never crash the auth server.
+	defer func() {
+		if r := recover(); r != nil {
+			err := fmt.Errorf("recovered from panic: %v", r)
+			pipeline.Logger.Error(err, "panic while evaluating the auth pipeline", "stack", string(debug.Stack()))
+			result = auth.AuthResult{Code: rpc.INTERNAL, Message: RESPONSE_MESSAGE_INTERNAL_ERROR}
+		}
+	}()
 
 	if err := pipeline.evaluateConditions(pipeline.AuthConfig.Conditions); err != nil {
 		pipeline.Logger.V(1).Info("skipping", "reason", err)
@@ -473,6 +495,13 @@ func (pipeline *AuthPipeline) Evaluate() auth.AuthResult {
 
 	go func() {
 		defer close(authResult)
+		defer func() {
+			if r := recover(); r != nil {
+				err := fmt.Errorf("recovered from panic: %v", r)
+				pipeline.Logger.Error(err, "panic while evaluating the auth pipeline", "stack", string(debug.Stack()))
+				authResult <- auth.AuthResult{Code: rpc.INTERNAL, Message: RESPONSE_MESSAGE_INTERNAL_ERROR}
+			}
+		}()
 
 		evaluateFunc := func() {
 			// phase 1: identity verification
