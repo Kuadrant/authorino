@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/common/model"
 )
 
 var DeepMetricsEnabled = false
@@ -20,12 +21,17 @@ type Object interface {
 	MetricsEnabled() bool
 }
 
-// IsReservedLabelName reports whether labelName cannot be used as a custom prometheus label:
-// 'le' is reserved for histogram buckets (prometheus panics at metric construction when it
-// appears as a label of a histogram), and names prefixed with '__' are reserved for internal
-// use (prometheus rejects them at metric construction or collection time).
-func IsReservedLabelName(labelName string) bool {
-	return labelName == "le" || strings.HasPrefix(labelName, "__")
+// IsValidMetricLabelName reports whether labelName can be used as a custom metric label:
+// it applies the same rule prometheus applies to const label names — a valid label name under
+// the active validation scheme (never empty, never invalid UTF-8), and not '__'-prefixed
+// (reserved for internal use) — and, on top, rejects 'le', which prometheus reserves for
+// histogram buckets and panics on. Label names can come from request-supplied metadata, so an
+// invalid one must be dropped before it reaches prometheus: it would fail metric construction
+// or collection for every scrape, until the process restarts.
+func IsValidMetricLabelName(labelName string) bool {
+	return model.NameValidationScheme.IsValidLabelName(labelName) &&
+		!strings.HasPrefix(labelName, "__") &&
+		labelName != "le"
 }
 
 func Register(metrics ...prometheus.Collector) {
