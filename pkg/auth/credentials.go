@@ -137,9 +137,10 @@ func getCredFromAuthHeader(headers map[string]string, keyName string) (string, e
 	if !ok {
 		return "", errNotFound
 	}
+	// the auth scheme is case-insensitive (RFC 9110, section 11.1)
 	prefix := keyName + " "
-	if strings.HasPrefix(authHeader, prefix) {
-		return strings.TrimPrefix(authHeader, prefix), nil
+	if len(authHeader) >= len(prefix) && strings.EqualFold(authHeader[:len(prefix)], prefix) {
+		return authHeader[len(prefix):], nil
 	}
 	return "", errNotFound
 }

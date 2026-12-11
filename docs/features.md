@@ -63,7 +63,7 @@ Changes the case of a string. E.g. `auth.identity.username.@case:upper` → `"JA
 Replaces a substring within a string. E.g. `auth.identity.username.@replace:{"old":"Smith","new":"Doe"}` → `"Jane Doe"`.
 
 **`@extract:{"sep":string,"pos":int}`**<br/>
-Splits a string at occurrences of a separator (default: `" "`) and selects the substring at the `pos`-th position (default: `0`). E.g. `context.request.path.@extract:{"sep":"/","pos":2}` → `123`.
+Splits a string at occurrences of a separator (default: `" "`) and selects the substring at the `pos`-th position (default: `0`). An out-of-range position (negative or past the last substring) or a non-integral number resolves to `null`. E.g. `context.request.path.@extract:{"sep":"/","pos":2}` → `123`.
 
 **`@base64:encode|decode`**<br/>
 base64-encodes or decodes a string value. E.g. `auth.identity.username.decoded.@base64:encode` → `"amFuZQo="`.<br/>
