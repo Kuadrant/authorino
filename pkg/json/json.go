@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"mime"
 	"net/http"
 	"regexp"
@@ -178,7 +179,21 @@ var extractJSONStr = func(json, arg string) string {
 			case "sep":
 				sep = value.String()
 			case "pos":
-				pos = value.Int()
+				if value.Type == gjson.Number {
+					// Parse the number position strictly: gjson's Result.Int() wraps position literals
+					// outside the int64 range modulo 2^64 (e.g. -18446744073709551615 wraps to 1),
+					// which would land past the bounds check below on an arbitrary wrapped index.
+					// Non-integral or out-of-range positions resolve to null, via the negative
+					// bounds check below.
+					if value.Num == math.Trunc(value.Num) && value.Num >= math.MinInt64 && value.Num <= math.MaxInt64 {
+						pos = int64(value.Num)
+					} else {
+						pos = -1
+					}
+				} else {
+					// non-number positions (e.g. a numeric string) keep the lenient legacy parsing
+					pos = value.Int()
+				}
 			}
 			return true
 		})
