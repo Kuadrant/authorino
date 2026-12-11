@@ -641,6 +641,38 @@ func TestEvaluateRecoversFromPanickingOptionalEvaluators(t *testing.T) {
 	})
 }
 
+// A recovered callback panic must fail the request with a clean internal-error result, leaving
+// no stale field from the deny-with customization of an earlier phase.
+func TestEvaluateRecoversFromPanickingCallbackAfterCustomizedDeny(t *testing.T) {
+	request := envoy_auth.CheckRequest{}
+	_ = gojson.Unmarshal([]byte(rawRequest), &request)
+
+	authConfigStaticResponse := "denied"
+	pipeline := newTestAuthPipeline(evaluators.AuthConfig{
+		IdentityConfigs: []auth.AuthConfigEvaluator{&failConfig{}},
+		CallbackConfigs: []auth.AuthConfigEvaluator{&panicConfig{}},
+		DenyWith: evaluators.DenyWith{
+			Unauthenticated: &evaluators.DenyWithValues{
+				Code: 302,
+				Headers: []json.JSONProperty{
+					{Name: "Location", Value: &json.JSONValue{Static: "https://my-app.io/login"}},
+				},
+				Body: &json.JSONValue{
+					Static: authConfigStaticResponse,
+				},
+			},
+		},
+	}, &request)
+
+	authResult := pipeline.Evaluate()
+
+	assert.Equal(t, authResult.Code, rpc.INTERNAL)
+	assert.Equal(t, authResult.Message, RESPONSE_MESSAGE_INTERNAL_ERROR)
+	assert.Equal(t, authResult.Status, envoy_type_v3.StatusCode(0))
+	assert.Equal(t, authResult.Body, "")
+	assert.Check(t, authResult.Headers == nil)
+}
+
 // Ordinary errors of the optional evaluators keep being tolerated: only recovered panics fail
 // the request.
 func TestEvaluateToleratesFailingOptionalEvaluators(t *testing.T) {
@@ -959,11 +991,12 @@ func TestPipelineMetricLabels(t *testing.T) {
 	assert.Equal(t, "", labels["nullLabel"])
 }
 
-// A custom metric label named 'le' — reserved by prometheus for histogram buckets — or prefixed
-// with '__' — reserved for internal use — would make prometheus panic at metric construction or
-// break metric collection, on request-supplied or AuthConfig-supplied input. Such label names
-// are dropped, wherever they come from.
-func TestPipelineMetricLabelsDropsReservedNames(t *testing.T) {
+// A custom metric label that prometheus does not accept as a label name — reserved ('le' for
+// histogram buckets, '__' prefix for internal use) or rejected by prometheus itself (empty) —
+// would make prometheus panic at metric construction or break metric collection, on
+// request-supplied or AuthConfig-supplied input. Such label names are dropped, wherever they
+// come from.
+func TestPipelineMetricLabelsDropsInvalidNames(t *testing.T) {
 	reqJSON := `{
 		"attributes": {
 			"metadata_context": {
@@ -971,6 +1004,7 @@ func TestPipelineMetricLabelsDropsReservedNames(t *testing.T) {
 					"io.kuadrant.metrics.labels": {
 						"le": "bucket",
 						"__internal": "reserved",
+						"": "empty",
 						"custom": { "cel_expr": "request.method" }
 					}
 				}
@@ -1000,6 +1034,8 @@ func TestPipelineMetricLabelsDropsReservedNames(t *testing.T) {
 	assert.Check(t, !hasLE)
 	_, hasReservedPrefix := labels["__internal"]
 	assert.Check(t, !hasReservedPrefix)
+	_, hasEmpty := labels[""]
+	assert.Check(t, !hasEmpty)
 }
 
 // newMetricLabelsPipeline builds a pipeline for a GET request to my-api whose filter

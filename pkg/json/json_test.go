@@ -232,6 +232,15 @@ func TestExtractJSONStr(t *testing.T) {
 		`auth.identity.serviceaccount.name.@extract:{"sep":":","pos":-18446744073709551615}`,
 		`auth.identity.serviceaccount.name.@extract:{"sep":":","pos":18446744073709551616}`,
 		`auth.identity.serviceaccount.name.@extract:{"sep":":","pos":9223372036854775808}`,
+		// non-integral and underflowing literals that would round to an integer (or to zero) as
+		// float64 resolve to null as well
+		`auth.identity.serviceaccount.name.@extract:{"sep":":","pos":1.0000000000000001}`,
+		`auth.identity.serviceaccount.name.@extract:{"sep":":","pos":0.99999999999999999}`,
+		`auth.identity.serviceaccount.name.@extract:{"sep":":","pos":-1e-400}`,
+		`auth.identity.serviceaccount.name.@extract:{"sep":":","pos":-0.1}`,
+		// huge exponents are rejected with bounded work, never expanded
+		`auth.identity.serviceaccount.name.@extract:{"sep":":","pos":1e400}`,
+		`auth.identity.serviceaccount.name.@extract:{"sep":":","pos":1e99999999999999999999}`,
 	}
 	for _, pattern := range outOfRange {
 		result := gjson.Get(jsonData, pattern)
@@ -239,9 +248,60 @@ func TestExtractJSONStr(t *testing.T) {
 		assert.Equal(t, result.String(), "", pattern)
 	}
 
-	// lenient positions keep their legacy behavior
-	assert.Equal(t, gjson.Get(jsonData, `auth.identity.serviceaccount.name.@extract:{"sep":":","pos":1.0}`).String(), "ns") // integral float number
-	assert.Equal(t, gjson.Get(jsonData, `auth.identity.serviceaccount.name.@extract:{"sep":":","pos":"1"}`).String(), "ns") // numeric string
+	// exact integer literals in range keep working, in every spelling
+	inRange := []struct{ pattern, expected string }{
+		{`auth.identity.serviceaccount.name.@extract:{"sep":":","pos":1.0}`, "ns"},  // integral float number
+		{`auth.identity.serviceaccount.name.@extract:{"sep":":","pos":1e0}`, "ns"},  // exponent notation
+		{`auth.identity.serviceaccount.name.@extract:{"sep":":","pos":"1"}`, "ns"},  // numeric string (legacy)
+		{`auth.identity.serviceaccount.name.@extract:{"sep":":","pos":-0}`, "my"},   // negative zero is zero
+		{`auth.identity.serviceaccount.name.@extract:{"sep":":","pos":-0.0}`, "my"}, // in any spelling
+	}
+	for _, tc := range inRange {
+		assert.Equal(t, gjson.Get(jsonData, tc.pattern).String(), tc.expected, tc.pattern)
+	}
+}
+
+func TestParseNumberLiteralPosition(t *testing.T) {
+	testCases := []struct {
+		raw      string
+		expected int64
+	}{
+		// zero, in any spelling
+		{"0", 0},
+		{"-0", 0},
+		{"0.000", 0},
+		{"-0.0", 0},
+		{"0e-3", 0},
+		// exact integers in range
+		{"1", 1},
+		{"-1", -1},
+		{"1.0", 1},
+		{"-1.0", -1},
+		{"1e0", 1},
+		{"1e1", 10},
+		{"1000000000000000000000e-21", 1}, // 10^21 · 10^-21, a full float64 round-trip apart
+		{"9223372036854775807", 9223372036854775807},
+		{"-9223372036854775808", -9223372036854775808},
+		// rejected (=-1): not an exact integer within the int64 range
+		{"1.5", -1},
+		{"-1e-400", -1},            // negative underflow: negative zero as float64, negative value in decimal
+		{"1e-400", -1},             // positive underflow: no position, and zero only after rounding
+		{"1.0000000000000001", -1}, // rounds to 1 as float64
+		{"0.99999999999999999", -1},
+		{"0.1", -1},
+		{"1e400", -1},
+		{"-9223372036854775809", -1},
+		{"9223372036854775808", -1},
+		{"18446744073709551615", -1},
+		{"-18446744073709551615", -1},
+		{"10000000000000000000", -1},
+		{"1e99999999999999999999", -1}, // exponent overflows the int type, never expanded
+		{"", -1},
+		{"not-a-number", -1},
+	}
+	for _, tc := range testCases {
+		assert.Equal(t, parseNumberLiteralPosition(tc.raw), tc.expected, "%q", tc.raw)
+	}
 }
 
 func TestReplaceJSONStr(t *testing.T) {
