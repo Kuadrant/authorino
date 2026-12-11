@@ -8,6 +8,7 @@ import (
 	"mime"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 	"unicode"
 
@@ -175,6 +176,69 @@ func StringifyJSON(data interface{}) (string, error) {
 	}
 }
 
+var jsonNumberRegex = regexp.MustCompile(`^(-?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$`)
+
+// parseNumberLiteralPosition parses a JSON number literal into an integer position, exactly.
+// It returns -1 for every literal that is not an exact integer within the int64 range (the
+// caller's negative bounds check resolves those to null), including non-integral values such as
+// 1.5, 1.0000000000000001 and 0.99999999999999999 (all of which round to integers as float64),
+// and negative underflow such as -1e-400 (which rounds to negative zero as float64).
+// The work is bounded by the length of the literal, request input cost considered: the exponent
+// is capped by strconv.Atoi's int range and positions past 19 digits can never fit an int64, so
+// huge powers of ten are never materialized (math/big would expand e.g. 1e999999999 into
+// gigabytes of digits).
+func parseNumberLiteralPosition(raw string) int64 {
+	m := jsonNumberRegex.FindStringSubmatch(raw)
+	if m == nil {
+		return -1
+	}
+
+	sign, intDigits, fracDigits, expDigits := m[1], m[2], m[3], m[4]
+
+	exp := 0
+	if expDigits != "" {
+		// an exponent beyond the int range can never encode a position within the int64 range
+		e, err := strconv.Atoi(expDigits)
+		if err != nil {
+			return -1
+		}
+		exp = e
+	}
+
+	digits := strings.TrimLeft(intDigits+fracDigits, "0")
+	if digits == "" {
+		// zero in any spelling: 0, 0.000, -0, 0e-3, -0.0 — position zero, not a negative one
+		return 0
+	}
+
+	// cut can be extreme — e.g. an exponent of -9223372036854775808 (Atoi accepts it, at the
+	// very bottom of the int range) — so the scale arithmetic below never negates it: the
+	// bounds stays true without wrapping, instead of panicking on a negative slice index. If
+	// the subtraction itself wraps, it can only wrap up to near MaxInt, which the positive
+	// branch then rejects.
+	if cut := exp - len(fracDigits); cut < 0 {
+		// negative scale: the cut-off digits must all be zeros for the value to be an exact integer
+		if len(digits)+cut < 0 || strings.TrimRight(digits[len(digits)+cut:], "0") != "" {
+			return -1
+		}
+		digits = digits[:len(digits)+cut]
+	} else if cut > 0 {
+		// positive scale: MaxInt64 has 19 digits, so longer numbers are out of range — never
+		// materialize them. cut is checked against 19 first, so an extreme exponent (e.g.
+		// 1e9223372036854775807) can neither wrap the length check below nor reach the repeat
+		if cut > 19 || len(digits)+cut > 19 {
+			return -1
+		}
+		digits = digits + strings.Repeat("0", cut)
+	}
+
+	pos, err := strconv.ParseInt(sign+digits, 10, 64)
+	if err != nil {
+		return -1
+	}
+	return pos
+}
+
 var extractJSONStr = func(json, arg string) string {
 	var sep = " "
 	var pos int64 = 0
@@ -185,7 +249,19 @@ var extractJSONStr = func(json, arg string) string {
 			case "sep":
 				sep = value.String()
 			case "pos":
-				pos = value.Int()
+				if value.Type == gjson.Number {
+					// Parse the number position from its literal, exactly: gjson's Result.Int()
+					// wraps position literals outside the int64 range modulo 2^64 (e.g.
+					// -18446744073709551615 wraps to 1), and float64 round-trips would accept
+					// non-integral literals that round to an integer (1.0000000000000001) and
+					// negative underflow (-1e-400, which is negative, not the zero it rounds to).
+					// Non-integral or out-of-range positions resolve to null, via the negative
+					// bounds check below.
+					pos = parseNumberLiteralPosition(value.Raw)
+				} else {
+					// non-number positions (e.g. a numeric string) keep the lenient legacy parsing
+					pos = value.Int()
+				}
 			}
 			return true
 		})
@@ -194,7 +270,10 @@ var extractJSONStr = func(json, arg string) string {
 	str := gjson.Parse(json).String()
 	parts := strings.Split(str, sep)
 
-	if pos >= int64(len(parts)) {
+	// `pos` must point to an actual part of the split string: out-of-range positions
+	// (negative or past the end) resolve to null, rather than panicking on the index.
+	// Returned to the caller as "n", which gjson parses as null.
+	if pos < 0 || pos >= int64(len(parts)) {
 		return "n"
 	}
 
