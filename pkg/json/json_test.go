@@ -241,6 +241,10 @@ func TestExtractJSONStr(t *testing.T) {
 		// huge exponents are rejected with bounded work, never expanded
 		`auth.identity.serviceaccount.name.@extract:{"sep":":","pos":1e400}`,
 		`auth.identity.serviceaccount.name.@extract:{"sep":":","pos":1e99999999999999999999}`,
+		// extreme exponents at the edges of the int range used to overflow the scale
+		// arithmetic and panic on a negative slice index — they resolve to null too
+		`auth.identity.serviceaccount.name.@extract:{"sep":":","pos":1e-9223372036854775808}`,
+		`auth.identity.serviceaccount.name.@extract:{"sep":":","pos":1e9223372036854775807}`,
 	}
 	for _, pattern := range outOfRange {
 		result := gjson.Get(jsonData, pattern)
@@ -296,6 +300,13 @@ func TestParseNumberLiteralPosition(t *testing.T) {
 		{"-18446744073709551615", -1},
 		{"10000000000000000000", -1},
 		{"1e99999999999999999999", -1}, // exponent overflows the int type, never expanded
+		// extreme exponents that Atoi accepts, at the very edges of the int range: the scale
+		// arithmetic must reject them without negating the scale, which would overflow and
+		// panic on a negative slice index (or a huge materialization)
+		{"1e-9223372036854775808", -1},
+		{"1e-9223372036854775807", -1},
+		{"1e9223372036854775807", -1},
+		{"100e9223372036854775805", -1},
 		{"", -1},
 		{"not-a-number", -1},
 	}
