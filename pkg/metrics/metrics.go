@@ -6,9 +6,11 @@ import (
 	"maps"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/common/model"
 )
 
 var DeepMetricsEnabled = false
@@ -17,6 +19,24 @@ type Object interface {
 	GetType() string
 	GetName() string
 	MetricsEnabled() bool
+}
+
+// IsValidMetricLabelName reports whether labelName can be used as a custom metric label:
+// it applies the same rule prometheus applies to const label names — a valid label name under
+// the active validation scheme (never empty, never invalid UTF-8), and not '__'-prefixed
+// (reserved for internal use) — and, on top, rejects 'le', which prometheus reserves for
+// histogram buckets and panics on. Label names can come from request-supplied metadata, so an
+// invalid one must be dropped before it reaches prometheus: it would fail metric construction
+// or collection for every scrape, until the process restarts.
+func IsValidMetricLabelName(labelName string) bool {
+	// The deprecated NameValidationScheme global is exactly the value client_golang itself
+	// consults for const label names (prometheus/client_golang/prometheus/labels.go), so
+	// reading it here — deprecated or not — is the only way to keep this rule in sync with
+	// whatever prometheus accepts under the active validation scheme.
+	if !model.NameValidationScheme.IsValidLabelName(labelName) { //nolint:staticcheck // deliberate: read the active scheme for parity with client_golang, which consults the same global
+		return false
+	}
+	return !strings.HasPrefix(labelName, "__") && labelName != "le"
 }
 
 func Register(metrics ...prometheus.Collector) {

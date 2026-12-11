@@ -3,8 +3,10 @@ package service
 import (
 	gocontext "context"
 	gojson "encoding/json"
+	"errors"
 	"fmt"
 	"maps"
+	"runtime/debug"
 	"sort"
 	"strings"
 	"sync"
@@ -52,10 +54,19 @@ func init() {
 	)
 }
 
+// errRecoveredPanic is the generic, client-facing error for a panic recovered while evaluating
+// an authconfig rule. The panic value and stack trace are kept in the log only, never returned
+// to the client.
+var errRecoveredPanic = errors.New("failed to evaluate the authconfig rule")
+
 type EvaluationResponse struct {
 	Evaluator auth.AuthConfigEvaluator
 	Object    interface{}
 	Error     error
+	// Panicked tells whether the error (if any) was caused by a recovered panic, as opposed to
+	// an ordinary evaluation error. Ordinary errors of the optional evaluators (metadata,
+	// response, callbacks) are tolerated; recovered panics fail the request.
+	Panicked bool
 }
 
 func (evresp *EvaluationResponse) Success() bool {
@@ -135,9 +146,11 @@ func (pipeline *AuthPipeline) evaluateAuthConfig(config auth.AuthConfigEvaluator
 		}
 	}
 
+	var resp EvaluationResponse
+
 	evaluateFunc := func() {
 		if authObj, err := config.Call(pipeline, ctx); err != nil {
-			*respChannel <- newEvaluationResponse(config, nil, err)
+			resp = newEvaluationResponse(config, nil, err)
 
 			metrics.ReportMetricWithObject(authServerEvaluatorDeniedMetric, monitorable, pipeline.evaluatorMetricLabels(monitorable))
 
@@ -145,7 +158,7 @@ func (pipeline *AuthPipeline) evaluateAuthConfig(config auth.AuthConfigEvaluator
 				failureCallback()
 			}
 		} else {
-			*respChannel <- newEvaluationResponse(config, authObj, nil)
+			resp = newEvaluationResponse(config, authObj, nil)
 
 			if successCallback != nil {
 				successCallback()
@@ -154,6 +167,11 @@ func (pipeline *AuthPipeline) evaluateAuthConfig(config auth.AuthConfigEvaluator
 	}
 
 	metrics.ReportTimedMetricWithObject(authServerEvaluatorDurationMetric, evaluateFunc, monitorable, pipeline.evaluatorMetricLabels(monitorable))
+
+	// published only here, after the timed evaluation: the duration metric observation runs in
+	// a defer inside ReportTimedMetricWithObject, so a panic there must not double-send the
+	// response (the recovered panic is published by the goroutine's panic handler instead)
+	*respChannel <- resp
 }
 
 type authConfigEvaluationStrategy func(conf auth.AuthConfigEvaluator, ctx gocontext.Context, respChannel *chan EvaluationResponse, cancel func())
@@ -168,6 +186,28 @@ func (pipeline *AuthPipeline) evaluateAuthConfigs(authConfigs []auth.AuthConfigE
 		objConfig := authConfig
 		go func() {
 			defer waitGroup.Done()
+			// A panic while evaluating an authconfig rule (e.g. a runtime error in a malicious or
+			// otherwise broken selector) must fail the request closed, never crash the auth server.
+			defer func() {
+				if r := recover(); r != nil {
+					// never log the config struct itself: it can carry secrets (e.g. OAuth2 and
+					// other credentials held by the evaluator); log its type and name instead
+					monitorable, _ := objConfig.(metrics.Object)
+					evaluatorType, evaluatorName := fmt.Sprintf("%T", objConfig), ""
+					if monitorable != nil {
+						evaluatorType = monitorable.GetType()
+						evaluatorName = monitorable.GetName()
+					}
+					// the panic value and stack trace stay in the log; the client only ever sees
+					// the generic error below
+					pipeline.Logger.Error(fmt.Errorf("recovered from panic: %v", r), "panic while evaluating authconfig rule", "evaluatorType", evaluatorType, "evaluatorName", evaluatorName, "stack", string(debug.Stack()))
+					metrics.ReportMetricWithObject(authServerEvaluatorDeniedMetric, monitorable, pipeline.evaluatorMetricLabels(monitorable))
+
+					resp := newEvaluationResponse(objConfig, nil, errRecoveredPanic)
+					resp.Panicked = true
+					*respChannel <- resp
+				}
+			}()
 			evaluate(objConfig, ctx, respChannel, cancel)
 		}()
 	}
@@ -269,7 +309,7 @@ func (pipeline *AuthPipeline) evaluateIdentityConfigs() EvaluationResponse {
 	}
 }
 
-func (pipeline *AuthPipeline) evaluateMetadataConfigs() {
+func (pipeline *AuthPipeline) evaluateMetadataConfigs() EvaluationResponse {
 	logger := pipeline.Logger.WithName("metadata").V(1)
 	authConfigsByPriority, priorities := groupAuthConfigsByPriority(pipeline.AuthConfig.MetadataConfigs)
 
@@ -286,6 +326,11 @@ func (pipeline *AuthPipeline) evaluateMetadataConfigs() {
 			conf, _ := resp.Evaluator.(*evaluators.MetadataConfig)
 			obj := resp.Object
 
+			// ordinary errors fetching metadata are tolerated; a recovered panic fails the request
+			if resp.Panicked {
+				return resp
+			}
+
 			if resp.Success() {
 				pipeline.setMetadataObj(conf, obj)
 				logger.Info("fetched auth metadata", "config", conf, "object", obj)
@@ -294,6 +339,8 @@ func (pipeline *AuthPipeline) evaluateMetadataConfigs() {
 			}
 		}
 	}
+
+	return EvaluationResponse{}
 }
 
 func (pipeline *AuthPipeline) evaluateAuthorizationConfigs() EvaluationResponse {
@@ -332,7 +379,7 @@ func (pipeline *AuthPipeline) evaluateAuthorizationConfigs() EvaluationResponse 
 	return EvaluationResponse{}
 }
 
-func (pipeline *AuthPipeline) evaluateResponseConfigs() {
+func (pipeline *AuthPipeline) evaluateResponseConfigs() EvaluationResponse {
 	logger := pipeline.Logger.WithName("response").V(1)
 	authConfigsByPriority, priorities := groupAuthConfigsByPriority(pipeline.AuthConfig.ResponseConfigs)
 
@@ -349,6 +396,11 @@ func (pipeline *AuthPipeline) evaluateResponseConfigs() {
 			conf, _ := resp.Evaluator.(*evaluators.ResponseConfig)
 			obj := resp.Object
 
+			// ordinary errors building dynamic responses are tolerated; a recovered panic fails the request
+			if resp.Panicked {
+				return resp
+			}
+
 			if resp.Success() {
 				pipeline.setResponseObj(conf, obj)
 				logger.Info("dynamic response built", "config", conf, "object", obj)
@@ -357,9 +409,11 @@ func (pipeline *AuthPipeline) evaluateResponseConfigs() {
 			}
 		}
 	}
+
+	return EvaluationResponse{}
 }
 
-func (pipeline *AuthPipeline) executeCallbacks() {
+func (pipeline *AuthPipeline) executeCallbacks() EvaluationResponse {
 	logger := pipeline.Logger.WithName("callbacks").V(1)
 	authConfigsByPriority, priorities := groupAuthConfigsByPriority(pipeline.AuthConfig.CallbackConfigs)
 
@@ -376,6 +430,11 @@ func (pipeline *AuthPipeline) executeCallbacks() {
 			conf, _ := resp.Evaluator.(*evaluators.CallbackConfig)
 			obj := resp.Object
 
+			// ordinary callback errors are tolerated; a recovered panic fails the request
+			if resp.Panicked {
+				return resp
+			}
+
 			if resp.Success() {
 				pipeline.setCallbackObj(conf, obj)
 				logger.Info("callback executed", "config", conf, "object", obj)
@@ -384,6 +443,8 @@ func (pipeline *AuthPipeline) executeCallbacks() {
 			}
 		}
 	}
+
+	return EvaluationResponse{}
 }
 
 func (pipeline *AuthPipeline) evaluateConditions(conditions jsonexp.Expression) error {
@@ -459,8 +520,18 @@ func (pipeline *AuthPipeline) setCallbackObj(conf *evaluators.CallbackConfig, ob
 }
 
 // Evaluate evaluates all steps of the auth pipeline (identity → metadata → policy enforcement)
-func (pipeline *AuthPipeline) Evaluate() auth.AuthResult {
-	result := auth.AuthResult{Code: rpc.OK}
+func (pipeline *AuthPipeline) Evaluate() (result auth.AuthResult) {
+	result = auth.AuthResult{Code: rpc.OK}
+
+	// A panic while evaluating the pipeline (e.g. a runtime error in a malicious or otherwise
+	// broken selector) must fail the request closed, never crash the auth server.
+	defer func() {
+		if r := recover(); r != nil {
+			err := fmt.Errorf("recovered from panic: %v", r)
+			pipeline.Logger.Error(err, "panic while evaluating the auth pipeline", "stack", string(debug.Stack()))
+			result = auth.AuthResult{Code: rpc.INTERNAL, Message: RESPONSE_MESSAGE_INTERNAL_ERROR}
+		}
+	}()
 
 	if err := pipeline.evaluateConditions(pipeline.AuthConfig.Conditions); err != nil {
 		pipeline.Logger.V(1).Info("skipping", "reason", err)
@@ -473,6 +544,13 @@ func (pipeline *AuthPipeline) Evaluate() auth.AuthResult {
 
 	go func() {
 		defer close(authResult)
+		defer func() {
+			if r := recover(); r != nil {
+				err := fmt.Errorf("recovered from panic: %v", r)
+				pipeline.Logger.Error(err, "panic while evaluating the auth pipeline", "stack", string(debug.Stack()))
+				authResult <- auth.AuthResult{Code: rpc.INTERNAL, Message: RESPONSE_MESSAGE_INTERNAL_ERROR}
+			}
+		}()
 
 		evaluateFunc := func() {
 			// phase 1: identity verification
@@ -481,32 +559,40 @@ func (pipeline *AuthPipeline) Evaluate() auth.AuthResult {
 				result.Message = resp.GetErrorMessage()
 				result.Headers = pipeline.AuthConfig.GetChallengeHeaders()
 				result = pipeline.customizeDenyWith(result, pipeline.AuthConfig.Unauthenticated)
-			} else {
-				// phase 2: external metadata
-				pipeline.evaluateMetadataConfigs()
-
+			} else if resp := pipeline.evaluateMetadataConfigs(); !resp.Success() {
+				// phase 2: external metadata — a recovered panic fetching metadata fails the request
+				result.Code = rpc.INTERNAL
+				result.Message = RESPONSE_MESSAGE_INTERNAL_ERROR
+			} else if resp := pipeline.evaluateAuthorizationConfigs(); !resp.Success() {
 				// phase 3: policy enforcement (authorization)
-				if resp := pipeline.evaluateAuthorizationConfigs(); !resp.Success() {
-					result.Code = rpc.PERMISSION_DENIED
-					result.Message = resp.GetErrorMessage()
-					result = pipeline.customizeDenyWith(result, pipeline.AuthConfig.Unauthorized)
-				} else {
-					// phase 4: response
-					pipeline.evaluateResponseConfigs()
-					responseHeaders, responseMetadata := evaluators.WrapResponses(pipeline.Response)
-					result.Headers = []map[string]string{responseHeaders}
-					result.Metadata = responseMetadata
-				}
+				result.Code = rpc.PERMISSION_DENIED
+				result.Message = resp.GetErrorMessage()
+				result = pipeline.customizeDenyWith(result, pipeline.AuthConfig.Unauthorized)
+			} else if resp := pipeline.evaluateResponseConfigs(); !resp.Success() {
+				// phase 4: dynamic response — a recovered panic building a dynamic response fails the request
+				result.Code = rpc.INTERNAL
+				result.Message = RESPONSE_MESSAGE_INTERNAL_ERROR
+			} else {
+				responseHeaders, responseMetadata := evaluators.WrapResponses(pipeline.Response)
+				result.Headers = []map[string]string{responseHeaders}
+				result.Metadata = responseMetadata
 			}
 
-			// phase 5: callbacks
-			pipeline.executeCallbacks()
+			// phase 5: callbacks — a recovered panic executing a callback fails the request,
+			// with a clean result carrying no stale field from an earlier deny-with customization
+			if resp := pipeline.executeCallbacks(); !resp.Success() {
+				result = auth.AuthResult{Code: rpc.INTERNAL, Message: RESPONSE_MESSAGE_INTERNAL_ERROR}
+			}
 
 			pipeline.reportStatusMetric(result.Code)
-			authResult <- result
 		}
 
 		metrics.ReportTimedMetric(authServerAuthConfigDurationMetric, evaluateFunc, pipeline.metricLabels())
+
+		// published only here, after the timed evaluation: the duration metric observation runs
+		// in a defer inside ReportTimedMetric, so a panic there must not double-send the result
+		// (the recovered panic is published by the panic handler above instead)
+		authResult <- result
 	}()
 
 	return <-authResult
@@ -584,6 +670,18 @@ func (pipeline *AuthPipeline) metricLabels() map[string]string {
 			default:
 				pipeline.Logger.V(1).Info("unexpected value kind", "kind", kind)
 			}
+		}
+	}
+
+	// Drop label names prometheus does not accept. Custom label names come from the
+	// AuthConfig's own labels and from request-supplied io.kuadrant.metrics.labels, so an
+	// invalid label name — empty, invalid UTF-8, or reserved ('le', '__' prefix) — would
+	// otherwise make prometheus panic at metric construction (histograms) or break metric
+	// collection, on user input.
+	for k := range labels {
+		if !metrics.IsValidMetricLabelName(k) {
+			pipeline.Logger.V(1).Info("dropping invalid metric label name", "label", k)
+			delete(labels, k)
 		}
 	}
 

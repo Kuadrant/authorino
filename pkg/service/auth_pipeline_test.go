@@ -84,6 +84,46 @@ func (c *failConfig) GetPriority() int {
 	return c.priority
 }
 
+type panicConfig struct {
+	priority int
+}
+
+func (c *panicConfig) Call(pipeline auth.AuthPipeline, ctx context.Context) (interface{}, error) {
+	panic("boom")
+}
+
+func (c *panicConfig) GetPriority() int {
+	return c.priority
+}
+
+// panickingConfigWithSecret is an evaluator carrying a value that would end up in the logs if
+// the panic recovery ever logged the whole config struct.
+type panickingConfigWithSecret struct {
+	ClientSecret string
+}
+
+func (c *panickingConfigWithSecret) Call(pipeline auth.AuthPipeline, ctx context.Context) (interface{}, error) {
+	panic("boom")
+}
+
+func (c *panickingConfigWithSecret) GetPriority() int {
+	return 0
+}
+
+// panickingExpression implements jsonexp.Expression and panics when evaluated.
+type panickingExpression struct{}
+
+func (panickingExpression) Matches(json string) (bool, error) {
+	panic("boom")
+}
+
+// panickingValue implements expressions.Value and panics when resolved.
+type panickingValue struct{}
+
+func (panickingValue) ResolveFor(json string) (interface{}, error) {
+	panic("boom")
+}
+
 // newTestAuthPipeline gives each pipeline its own expression caches, so no test sees what
 // another one compiled.
 func newTestAuthPipeline(authConfig evaluators.AuthConfig, req *envoy_auth.CheckRequest) *AuthPipeline {
@@ -503,6 +543,244 @@ func TestAuthPipelineWithMatchingConditionsInTheEvaluator(t *testing.T) {
 	assert.Check(t, authzConfig.called)
 }
 
+// The @extract selector modifier with a negative (out-of-range) "pos" used to panic with an
+// index-out-of-range runtime error, crashing the whole auth server process on the first request
+// matching the AuthConfig (GHSA-37r7-xjv5-6935). It must now resolve to null and simply fail
+// the evaluation.
+func TestAuthPipelineWithNegativePosExtractSelector(t *testing.T) {
+	request := envoy_auth.CheckRequest{}
+	_ = gojson.Unmarshal([]byte(rawRequest), &request)
+
+	pattern := `context.request.http.method.@extract:{"pos":-1}`
+	idConfig := &evaluators.IdentityConfig{Name: "plain", Plain: &identity.Plain{Value: &json.JSONValue{Pattern: pattern}, Pattern: pattern}}
+
+	pipeline := newTestAuthPipeline(evaluators.AuthConfig{
+		IdentityConfigs: []auth.AuthConfigEvaluator{idConfig},
+	}, &request)
+
+	authResult := pipeline.Evaluate() // used to crash the test binary (and the auth server) with a panic
+
+	assert.Equal(t, authResult.Code, rpc.UNAUTHENTICATED)
+	assert.Assert(t, strings.Contains(authResult.Message, "could not retrieve identity object"), authResult.Message)
+}
+
+// A panic in an identity evaluator must fail the request closed, never crash the auth server.
+func TestEvaluateRecoversFromPanickingIdentityEvaluator(t *testing.T) {
+	request := envoy_auth.CheckRequest{}
+	_ = gojson.Unmarshal([]byte(rawRequest), &request)
+
+	pipeline := newTestAuthPipeline(evaluators.AuthConfig{
+		IdentityConfigs: []auth.AuthConfigEvaluator{&panicConfig{}},
+	}, &request)
+
+	authResult := pipeline.Evaluate()
+
+	// the client only sees a generic error; the panic value stays in the log
+	assert.Equal(t, authResult.Code, rpc.UNAUTHENTICATED)
+	assert.Equal(t, authResult.Message, errRecoveredPanic.Error())
+}
+
+// A panic in an authorization evaluator must fail the request closed, never crash the auth server.
+func TestEvaluateRecoversFromPanickingAuthorizationEvaluator(t *testing.T) {
+	request := envoy_auth.CheckRequest{}
+	_ = gojson.Unmarshal([]byte(rawRequest), &request)
+
+	pipeline := newTestAuthPipeline(evaluators.AuthConfig{
+		IdentityConfigs:      []auth.AuthConfigEvaluator{&evaluators.IdentityConfig{Noop: &identity.Noop{}}},
+		AuthorizationConfigs: []auth.AuthConfigEvaluator{&panicConfig{}},
+	}, &request)
+
+	authResult := pipeline.Evaluate()
+
+	assert.Equal(t, authResult.Code, rpc.PERMISSION_DENIED)
+	assert.Equal(t, authResult.Message, errRecoveredPanic.Error())
+}
+
+// Ordinary errors of the optional evaluators are tolerated; a recovered panic in any of them
+// must fail the request with an internal error instead.
+func TestEvaluateRecoversFromPanickingOptionalEvaluators(t *testing.T) {
+	request := envoy_auth.CheckRequest{}
+	_ = gojson.Unmarshal([]byte(rawRequest), &request)
+
+	t.Run("metadata", func(t *testing.T) {
+		pipeline := newTestAuthPipeline(evaluators.AuthConfig{
+			IdentityConfigs: []auth.AuthConfigEvaluator{&evaluators.IdentityConfig{Noop: &identity.Noop{}}},
+			MetadataConfigs: []auth.AuthConfigEvaluator{&panicConfig{}},
+		}, &request)
+
+		authResult := pipeline.Evaluate()
+
+		assert.Equal(t, authResult.Code, rpc.INTERNAL)
+		assert.Equal(t, authResult.Message, RESPONSE_MESSAGE_INTERNAL_ERROR)
+	})
+
+	t.Run("response", func(t *testing.T) {
+		pipeline := newTestAuthPipeline(evaluators.AuthConfig{
+			IdentityConfigs:      []auth.AuthConfigEvaluator{&evaluators.IdentityConfig{Noop: &identity.Noop{}}},
+			AuthorizationConfigs: []auth.AuthConfigEvaluator{&evaluators.AuthorizationConfig{JSON: &authorization.JSONPatternMatching{}}},
+			ResponseConfigs:      []auth.AuthConfigEvaluator{&panicConfig{}},
+		}, &request)
+
+		authResult := pipeline.Evaluate()
+
+		assert.Equal(t, authResult.Code, rpc.INTERNAL)
+		assert.Equal(t, authResult.Message, RESPONSE_MESSAGE_INTERNAL_ERROR)
+	})
+
+	t.Run("callback", func(t *testing.T) {
+		pipeline := newTestAuthPipeline(evaluators.AuthConfig{
+			IdentityConfigs:      []auth.AuthConfigEvaluator{&evaluators.IdentityConfig{Noop: &identity.Noop{}}},
+			AuthorizationConfigs: []auth.AuthConfigEvaluator{&evaluators.AuthorizationConfig{JSON: &authorization.JSONPatternMatching{}}},
+			CallbackConfigs:      []auth.AuthConfigEvaluator{&panicConfig{}},
+		}, &request)
+
+		authResult := pipeline.Evaluate()
+
+		assert.Equal(t, authResult.Code, rpc.INTERNAL)
+		assert.Equal(t, authResult.Message, RESPONSE_MESSAGE_INTERNAL_ERROR)
+	})
+}
+
+// A recovered callback panic must fail the request with a clean internal-error result, leaving
+// no stale field from the deny-with customization of an earlier phase.
+func TestEvaluateRecoversFromPanickingCallbackAfterCustomizedDeny(t *testing.T) {
+	request := envoy_auth.CheckRequest{}
+	_ = gojson.Unmarshal([]byte(rawRequest), &request)
+
+	authConfigStaticResponse := "denied"
+	pipeline := newTestAuthPipeline(evaluators.AuthConfig{
+		IdentityConfigs: []auth.AuthConfigEvaluator{&failConfig{}},
+		CallbackConfigs: []auth.AuthConfigEvaluator{&panicConfig{}},
+		DenyWith: evaluators.DenyWith{
+			Unauthenticated: &evaluators.DenyWithValues{
+				Code: 302,
+				Headers: []json.JSONProperty{
+					{Name: "Location", Value: &json.JSONValue{Static: "https://my-app.io/login"}},
+				},
+				Body: &json.JSONValue{
+					Static: authConfigStaticResponse,
+				},
+			},
+		},
+	}, &request)
+
+	authResult := pipeline.Evaluate()
+
+	assert.Equal(t, authResult.Code, rpc.INTERNAL)
+	assert.Equal(t, authResult.Message, RESPONSE_MESSAGE_INTERNAL_ERROR)
+	assert.Equal(t, authResult.Status, envoy_type_v3.StatusCode(0))
+	assert.Equal(t, authResult.Body, "")
+	assert.Check(t, authResult.Headers == nil)
+}
+
+// Ordinary errors of the optional evaluators keep being tolerated: only recovered panics fail
+// the request.
+func TestEvaluateToleratesFailingOptionalEvaluators(t *testing.T) {
+	request := envoy_auth.CheckRequest{}
+	_ = gojson.Unmarshal([]byte(rawRequest), &request)
+
+	testCases := []struct {
+		name       string
+		authConfig evaluators.AuthConfig
+	}{
+		{
+			name: "metadata",
+			authConfig: evaluators.AuthConfig{
+				IdentityConfigs: []auth.AuthConfigEvaluator{&evaluators.IdentityConfig{Noop: &identity.Noop{}}},
+				MetadataConfigs: []auth.AuthConfigEvaluator{&failConfig{}},
+			},
+		},
+		{
+			name: "response",
+			authConfig: evaluators.AuthConfig{
+				IdentityConfigs:      []auth.AuthConfigEvaluator{&evaluators.IdentityConfig{Noop: &identity.Noop{}}},
+				AuthorizationConfigs: []auth.AuthConfigEvaluator{&evaluators.AuthorizationConfig{JSON: &authorization.JSONPatternMatching{}}},
+				ResponseConfigs:      []auth.AuthConfigEvaluator{&failConfig{}},
+			},
+		},
+		{
+			name: "callback",
+			authConfig: evaluators.AuthConfig{
+				IdentityConfigs:      []auth.AuthConfigEvaluator{&evaluators.IdentityConfig{Noop: &identity.Noop{}}},
+				AuthorizationConfigs: []auth.AuthConfigEvaluator{&evaluators.AuthorizationConfig{JSON: &authorization.JSONPatternMatching{}}},
+				CallbackConfigs:      []auth.AuthConfigEvaluator{&failConfig{}},
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			pipeline := newTestAuthPipeline(tc.authConfig, &request)
+
+			authResult := pipeline.Evaluate()
+
+			assert.Equal(t, authResult.Code, rpc.OK)
+		})
+	}
+}
+
+// A panic while evaluating the top-level conditions of the authconfig (the request's own
+// goroutine) must fail the request closed with an internal error.
+func TestEvaluateRecoversFromPanicInAuthConfigConditions(t *testing.T) {
+	request := envoy_auth.CheckRequest{}
+	_ = gojson.Unmarshal([]byte(rawRequest), &request)
+
+	pipeline := newTestAuthPipeline(evaluators.AuthConfig{
+		Conditions:      panickingExpression{},
+		IdentityConfigs: []auth.AuthConfigEvaluator{&evaluators.IdentityConfig{Noop: &identity.Noop{}}},
+	}, &request)
+
+	authResult := pipeline.Evaluate()
+
+	assert.Equal(t, authResult.Code, rpc.INTERNAL)
+	assert.Equal(t, authResult.Message, RESPONSE_MESSAGE_INTERNAL_ERROR)
+}
+
+// A panic while resolving extended identity properties (the pipeline's goroutine) must fail
+// the request closed with an internal error.
+func TestEvaluateRecoversFromPanicWhileResolvingIdentityExtension(t *testing.T) {
+	request := envoy_auth.CheckRequest{}
+	_ = gojson.Unmarshal([]byte(rawRequest), &request)
+
+	idConfig := &evaluators.IdentityConfig{
+		Name: "extended",
+		Noop: &identity.Noop{},
+		ExtendedProperties: []evaluators.IdentityExtension{
+			evaluators.NewIdentityExtension("prop", panickingValue{}, false),
+		},
+	}
+
+	pipeline := newTestAuthPipeline(evaluators.AuthConfig{
+		IdentityConfigs: []auth.AuthConfigEvaluator{idConfig},
+	}, &request)
+
+	authResult := pipeline.Evaluate()
+
+	assert.Equal(t, authResult.Code, rpc.INTERNAL)
+	assert.Equal(t, authResult.Message, RESPONSE_MESSAGE_INTERNAL_ERROR)
+}
+
+// The panic recovery must not log the config struct itself — evaluator configs can carry
+// secrets (e.g. OAuth2 and HTTP shared secrets): only the evaluator type and name are logged,
+// and the client sees nothing but a generic error.
+func TestPanicRecoveryNeitherLogsNorReturnsConfigSecrets(t *testing.T) {
+	request := envoy_auth.CheckRequest{}
+	_ = gojson.Unmarshal([]byte(rawRequest), &request)
+
+	pipeline := newTestAuthPipeline(evaluators.AuthConfig{
+		IdentityConfigs: []auth.AuthConfigEvaluator{&panickingConfigWithSecret{ClientSecret: "SUPER-SECRET-CLIENT-SECRET"}},
+	}, &request)
+	logs := recordLogs(pipeline)
+
+	authResult := pipeline.Evaluate()
+
+	assert.Equal(t, authResult.Code, rpc.UNAUTHENTICATED)
+	assert.Equal(t, countLogs(*logs, "SUPER-SECRET-CLIENT-SECRET"), 0)
+	assert.Equal(t, countLogs(*logs, `"msg"="panic while evaluating authconfig rule"`), 1)
+	assert.Equal(t, countLogs(*logs, "evaluatorType"), 1)
+	assert.Equal(t, authResult.Message, errRecoveredPanic.Error())
+}
+
 func TestAuthPipelineWithCallbacks(t *testing.T) {
 	callbackConfig := &successConfig{}
 
@@ -711,6 +989,53 @@ func TestPipelineMetricLabels(t *testing.T) {
 	// Unsupported labels
 	assert.Equal(t, "", labels["unResolvableLabel"])
 	assert.Equal(t, "", labels["nullLabel"])
+}
+
+// A custom metric label that prometheus does not accept as a label name — reserved ('le' for
+// histogram buckets, '__' prefix for internal use) or rejected by prometheus itself (empty) —
+// would make prometheus panic at metric construction or break metric collection, on
+// request-supplied or AuthConfig-supplied input. Such label names are dropped, wherever they
+// come from.
+func TestPipelineMetricLabelsDropsInvalidNames(t *testing.T) {
+	reqJSON := `{
+		"attributes": {
+			"metadata_context": {
+				"filter_metadata": {
+					"io.kuadrant.metrics.labels": {
+						"le": "bucket",
+						"__internal": "reserved",
+						"": "empty",
+						"custom": { "cel_expr": "request.method" }
+					}
+				}
+			},
+			"request": {
+				"http": {
+					"host": "my-api",
+					"path": "/operation",
+					"method": "GET"
+				}
+			}
+		}
+	}`
+
+	var request envoy_auth.CheckRequest
+	_ = gojson.Unmarshal([]byte(reqJSON), &request)
+
+	pipeline := newTestAuthPipeline(evaluators.AuthConfig{
+		Labels: map[string]string{"le": "from-authconfig", "authconfig": "api-protection"},
+	}, &request)
+
+	labels := pipeline.metricLabels()
+
+	assert.Equal(t, "api-protection", labels["authconfig"])
+	assert.Equal(t, "GET", labels["custom"])
+	_, hasLE := labels["le"]
+	assert.Check(t, !hasLE)
+	_, hasReservedPrefix := labels["__internal"]
+	assert.Check(t, !hasReservedPrefix)
+	_, hasEmpty := labels[""]
+	assert.Check(t, !hasEmpty)
 }
 
 // newMetricLabelsPipeline builds a pipeline for a GET request to my-api whose filter
