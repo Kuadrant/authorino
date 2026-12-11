@@ -29,9 +29,14 @@ type Object interface {
 // invalid one must be dropped before it reaches prometheus: it would fail metric construction
 // or collection for every scrape, until the process restarts.
 func IsValidMetricLabelName(labelName string) bool {
-	return model.NameValidationScheme.IsValidLabelName(labelName) &&
-		!strings.HasPrefix(labelName, "__") &&
-		labelName != "le"
+	// The deprecated NameValidationScheme global is exactly the value client_golang itself
+	// consults for const label names (prometheus/client_golang/prometheus/labels.go), so
+	// reading it here — deprecated or not — is the only way to keep this rule in sync with
+	// whatever prometheus accepts under the active validation scheme.
+	if !model.NameValidationScheme.IsValidLabelName(labelName) { //nolint:staticcheck // deliberate: read the active scheme for parity with client_golang, which consults the same global
+		return false
+	}
+	return !strings.HasPrefix(labelName, "__") && labelName != "le"
 }
 
 func Register(metrics ...prometheus.Collector) {
