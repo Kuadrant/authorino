@@ -18,6 +18,30 @@ func TestReportMetric(t *testing.T) {
 	assert.Equal(t, 1, testutil.CollectAndCount(metric))
 }
 
+func TestIsValidMetricLabelName(t *testing.T) {
+	testCases := []struct {
+		labelName string
+		expected  bool
+	}{
+		// valid: whatever prometheus itself accepts as a const label name, minus the reserved ones
+		{"namespace", true},
+		{"authconfig", true},
+		{"_private", true},
+		{"with space and ünïcode", true}, // valid UTF-8, so prometheus accepts it under its default validation scheme
+		{"app.kubernetes.io/name", true},
+		// invalid: reserved by prometheus
+		{"", false},   // empty names are rejected by every validation scheme
+		{"le", false}, // histogram bucket label: prometheus panics on it at metric construction
+		{"__meta", false},
+		{"__", false},
+		// invalid: not valid UTF-8
+		{"\xff", false},
+	}
+	for _, tc := range testCases {
+		assert.Equal(t, IsValidMetricLabelName(tc.labelName), tc.expected, "%q", tc.labelName)
+	}
+}
+
 func TestReportMetricWithStatus(t *testing.T) {
 	metric := NewDynamicCounter("foo", "Foo metric")
 	ReportMetricWithStatus(metric, "OK", map[string]string{})

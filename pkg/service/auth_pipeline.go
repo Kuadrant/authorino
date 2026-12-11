@@ -570,12 +570,10 @@ func (pipeline *AuthPipeline) Evaluate() (result auth.AuthResult) {
 				result.Metadata = responseMetadata
 			}
 
-			// phase 5: callbacks — a recovered panic executing a callback fails the request
+			// phase 5: callbacks — a recovered panic executing a callback fails the request,
+			// with a clean result carrying no stale field from an earlier deny-with customization
 			if resp := pipeline.executeCallbacks(); !resp.Success() {
-				result.Code = rpc.INTERNAL
-				result.Message = RESPONSE_MESSAGE_INTERNAL_ERROR
-				result.Headers = nil
-				result.Metadata = nil
+				result = auth.AuthResult{Code: rpc.INTERNAL, Message: RESPONSE_MESSAGE_INTERNAL_ERROR}
 			}
 
 			pipeline.reportStatusMetric(result.Code)
@@ -641,13 +639,14 @@ func (pipeline *AuthPipeline) metricLabels() map[string]string {
 		}
 	}
 
-	// Drop label names prometheus reserves or rejects. Custom label names come from the
-	// AuthConfig's own labels and from request-supplied io.kuadrant.metrics.labels, so a label
-	// named 'le' or prefixed with '__' would otherwise make prometheus panic at metric
-	// construction (histograms) or break metric collection, on user input.
+	// Drop label names prometheus does not accept. Custom label names come from the
+	// AuthConfig's own labels and from request-supplied io.kuadrant.metrics.labels, so an
+	// invalid label name — empty, invalid UTF-8, or reserved ('le', '__' prefix) — would
+	// otherwise make prometheus panic at metric construction (histograms) or break metric
+	// collection, on user input.
 	for k := range labels {
-		if metrics.IsReservedLabelName(k) {
-			pipeline.Logger.V(1).Info("dropping reserved metric label name", "label", k)
+		if !metrics.IsValidMetricLabelName(k) {
+			pipeline.Logger.V(1).Info("dropping invalid metric label name", "label", k)
 			delete(labels, k)
 		}
 	}
