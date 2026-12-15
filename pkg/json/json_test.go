@@ -448,3 +448,16 @@ func TestStringifyJSON(t *testing.T) {
 	assert.Equal(t, str, `{"prop_str":"str","prop_num":123,"prop_bool":false,"prop_null":null,"prop_arr":["a","b","c"],"prop_obj":{"a_prop":"a_value"}}`)
 	assert.NilError(t, err)
 }
+
+func TestStringModifiersKeepSpecialCharacters(t *testing.T) {
+	const jsonData = `{"user":"CORP\\alice","quote":"say \"hi\" now","multi":"line1\nline2"}`
+
+	assert.Equal(t, gjson.Get(jsonData, `user.@replace:{"old":"bob","new":"carol"}`).String(), `CORP\alice`)
+	assert.Equal(t, gjson.Get(jsonData, `user.@replace:{"old":"alice","new":"bob"}`).String(), `CORP\bob`)
+	assert.Equal(t, gjson.Get(jsonData, `user.@extract:{"pos":0}`).String(), `CORP\alice`)
+	assert.Equal(t, gjson.Get(jsonData, `quote.@extract:{"pos":1}`).String(), `"hi"`)
+	assert.Equal(t, gjson.Get(jsonData, `quote.@replace:{"old":"now","new":"later"}`).String(), `say "hi" later`)
+	assert.Equal(t, gjson.Get(jsonData, `multi.@case:upper`).String(), "LINE1\nLINE2")
+	assert.Equal(t, gjson.Get(jsonData, `user.@case:lower`).String(), `corp\alice`)
+	assert.Equal(t, gjson.Get(jsonData, `user.@base64:encode|@base64:decode`).String(), `CORP\alice`)
+}

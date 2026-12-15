@@ -302,13 +302,19 @@ var replaceJSONStr = func(json, arg string) string {
 }
 
 var caseJSONStr = func(json, arg string) string {
+	var convert func(string) string
 	switch arg {
 	case "upper":
-		return strings.ToUpper(json)
+		convert = strings.ToUpper
 	case "lower":
-		return strings.ToLower(json)
+		convert = strings.ToLower
+	default:
+		return json
 	}
-	return json
+	if str := gjson.Parse(json); str.Type == gjson.String {
+		return wrap(convert(str.String()))
+	}
+	return convert(json)
 }
 
 var base64JSONStr = func(json, arg string) string {
@@ -321,12 +327,12 @@ var base64JSONStr = func(json, arg string) string {
 	case "decode":
 		if len(str)%4 == 0 {
 			if decoded, err := base64.StdEncoding.DecodeString(str); err == nil {
-				return wrap(escapeQuotes(string(decoded)))
+				return wrap(string(decoded))
 			}
 		}
 		// try raw standard encoding if unpadded or error
 		decoded, _ := base64.RawStdEncoding.DecodeString(str)
-		return wrap(escapeQuotes(string(decoded)))
+		return wrap(string(decoded))
 	default:
 		return json
 	}
@@ -343,12 +349,13 @@ var stripJSONstr = func(json, arg string) string {
 	return json
 }
 
+// wrap encodes s as a JSON string, escaping quotes, backslashes and control characters
 func wrap(s string) string {
-	return fmt.Sprintf("\"%s\"", s)
-}
-
-func escapeQuotes(s string) string {
-	return strings.ReplaceAll(s, `"`, `\"`)
+	var b strings.Builder
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(s)
+	return strings.TrimSuffix(b.String(), "\n")
 }
 
 func init() {
