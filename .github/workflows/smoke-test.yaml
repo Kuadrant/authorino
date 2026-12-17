@@ -19,7 +19,7 @@ jobs:
     runs-on: ${{ matrix.platform }}
     if: ${{ github.event.workflow_run.conclusion == 'success' }}
     env:
-      GOTOOLCHAIN: go1.27.4
+      GOTOOLCHAIN: go1.27.5
     defaults:
       run:
         shell: bash
