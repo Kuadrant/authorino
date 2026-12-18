@@ -87,8 +87,22 @@ type AuthConfigReconciler struct {
 	StatusReport                *StatusReportMap
 	LabelSelector               labels.Selector
 	Namespace                   string
+	// APIReader reads Secrets straight from the API server. The manager's cache
+	// only holds Secrets matching the secret label selector, but AuthConfigs can
+	// reference Secrets without that label: credentials, shared secrets, signing
+	// keys, and the API key and client certificate Secrets loaded when an
+	// AuthConfig is reconciled. If nil, the cached Client is used.
+	APIReader client.Reader
 
 	indexBootstrap sync.Mutex
+}
+
+// secretReader returns the reader for Secrets referenced by AuthConfigs.
+func (r *AuthConfigReconciler) secretReader() client.Reader {
+	if r.APIReader != nil {
+		return r.APIReader
+	}
+	return r.Client
 }
 
 // newKubernetesClient creates a new detached, non-cached Kubernetes API client with the specified timeout.
@@ -359,7 +373,7 @@ func (r *AuthConfigReconciler) translateAuthConfig(ctx context.Context, authConf
 			oauth2Identity := identity.OAuth2TokenIntrospection
 
 			secret := &v1.Secret{}
-			if err := r.Get(ctx, types.NamespacedName{
+			if err := r.secretReader().Get(ctx, types.NamespacedName{
 				Namespace: authConfig.Namespace,
 				Name:      oauth2Identity.Credentials.Name},
 				secret); err != nil {
@@ -413,7 +427,7 @@ func (r *AuthConfigReconciler) translateAuthConfig(ctx context.Context, authConf
 			if err != nil {
 				return nil, err
 			}
-			translatedIdentity.APIKey = identity_evaluators.NewApiKeyIdentity(identityCfgName, selector, namespace, authCred, r.Client, ctxWithLogger)
+			translatedIdentity.APIKey = identity_evaluators.NewApiKeyIdentity(identityCfgName, selector, namespace, authCred, r.secretReader(), ctxWithLogger)
 
 		// MTLS
 		case api.X509ClientCertificateAuthentication:
@@ -439,7 +453,7 @@ func (r *AuthConfigReconciler) translateAuthConfig(ctx context.Context, authConf
 					}
 				}
 			}
-			translatedIdentity.MTLS = identity_evaluators.NewMTLSIdentity(identityCfgName, selector, namespace, xfccHeader, clientCertHeader, expression, r.Client, ctxWithLogger)
+			translatedIdentity.MTLS = identity_evaluators.NewMTLSIdentity(identityCfgName, selector, namespace, xfccHeader, clientCertHeader, expression, r.secretReader(), ctxWithLogger)
 
 		// kubernetes auth
 		case api.KubernetesTokenReviewAuthentication:
@@ -505,7 +519,7 @@ func (r *AuthConfigReconciler) translateAuthConfig(ctx context.Context, authConf
 		// uma
 		case api.UmaResourceMetadata:
 			secret := &v1.Secret{}
-			if err := r.Get(ctx, types.NamespacedName{
+			if err := r.secretReader().Get(ctx, types.NamespacedName{
 				Namespace: authConfig.Namespace,
 				Name:      metadata.Uma.Credentials.Name},
 				secret); err != nil {
@@ -624,7 +638,7 @@ func (r *AuthConfigReconciler) translateAuthConfig(ctx context.Context, authConf
 			if opa.External != nil {
 				externalRegistry := opa.External
 				if externalRegistry.SharedSecret != nil {
-					if err := r.Get(ctx, types.NamespacedName{
+					if err := r.secretReader().Get(ctx, types.NamespacedName{
 						Namespace: authConfig.Namespace,
 						Name:      externalRegistry.SharedSecret.Name},
 						secret); err != nil {
@@ -741,7 +755,7 @@ func (r *AuthConfigReconciler) translateAuthConfig(ctx context.Context, authConf
 			secret := &v1.Secret{}
 			var sharedSecret string
 			if secretRef := authzed.SharedSecret; secretRef != nil {
-				if err := r.Get(ctx, types.NamespacedName{Namespace: authConfig.Namespace, Name: secretRef.Name}, secret); err != nil {
+				if err := r.secretReader().Get(ctx, types.NamespacedName{Namespace: authConfig.Namespace, Name: secretRef.Name}, secret); err != nil {
 					return nil, err // TODO: Review this error, perhaps we don't need to return an error, just reenqueue.
 				}
 				sharedSecret = string(secret.Data[secretRef.Key])
@@ -931,7 +945,7 @@ func injectResponseConfig(ctx context.Context, authConfig *api.AuthConfig, succe
 				Namespace: authConfig.Namespace,
 				Name:      signingKeyRef.Name,
 			}
-			if err := r.Get(ctx, secretName, secret); err != nil {
+			if err := r.secretReader().Get(ctx, secretName, secret); err != nil {
 				return err // TODO: Review this error, perhaps we don't need to return an error, just reenqueue.
 			} else {
 				if signingKey, err := response_evaluators.NewSigningKey(
@@ -1186,7 +1200,7 @@ func (r *AuthConfigReconciler) buildGenericHttpEvaluator(ctx context.Context, ht
 	var sharedSecret string
 	if sharedSecretRef := http.SharedSecret; sharedSecretRef != nil {
 		secret := &v1.Secret{}
-		if err := r.Get(ctx, types.NamespacedName{Namespace: namespace, Name: sharedSecretRef.Name}, secret); err != nil {
+		if err := r.secretReader().Get(ctx, types.NamespacedName{Namespace: namespace, Name: sharedSecretRef.Name}, secret); err != nil {
 			return nil, err // TODO: Review this error, perhaps we don't need to return an error, just reenqueue.
 		}
 		sharedSecret = string(secret.Data[sharedSecretRef.Key])
@@ -1196,7 +1210,7 @@ func (r *AuthConfigReconciler) buildGenericHttpEvaluator(ctx context.Context, ht
 	oauth2TokenForceFetch := false
 	if oauth2Config := http.OAuth2; oauth2Config != nil {
 		secret := &v1.Secret{}
-		if err := r.Get(ctx, types.NamespacedName{Namespace: namespace, Name: oauth2Config.ClientSecret.Name}, secret); err != nil {
+		if err := r.secretReader().Get(ctx, types.NamespacedName{Namespace: namespace, Name: oauth2Config.ClientSecret.Name}, secret); err != nil {
 			return nil, err // TODO: Review this error, perhaps we don't need to return an error, just reenqueue.
 		}
 		clientSecret := string(secret.Data[oauth2Config.ClientSecret.Key])
