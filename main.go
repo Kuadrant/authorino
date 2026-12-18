@@ -28,7 +28,6 @@ import (
 	"time"
 
 	"k8s.io/client-go/rest"
-	"sigs.k8s.io/controller-runtime/pkg/cache"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
@@ -299,9 +298,11 @@ func runAuthorizationServer(cmd *cobra.Command, _ []string) {
 		HealthProbeBindAddress: opts.healthProbeAddr,
 		PprofBindAddress:       opts.pprofAddr,
 		LeaderElection:         false,
-	}
-	if opts.watchNamespace != "" {
-		baseManagerOptions.Cache.DefaultNamespaces = map[string]cache.Config{opts.watchNamespace: {}}
+		Cache: controllers.CacheOptions(
+			opts.watchNamespace,
+			controllers.ToLabelSelector(opts.watchedAuthConfigLabelSelector),
+			controllers.ToLabelSelector(opts.watchedSecretLabelSelector),
+		),
 	}
 
 	// sets up the reconciliation manager
@@ -328,6 +329,7 @@ func runAuthorizationServer(cmd *cobra.Command, _ []string) {
 	// sets up the authconfig reconciler
 	authConfigReconciler := &controllers.AuthConfigReconciler{
 		Client:                      mgr.GetClient(),
+		APIReader:                   mgr.GetAPIReader(),
 		EvaluatorClientOptions:      evaluatorClientOptions,
 		Index:                       index,
 		AllowSupersedingHostSubsets: opts.allowSupersedingHostSubsets,
