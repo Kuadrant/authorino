@@ -586,3 +586,37 @@ func TestJWKSVerifier_Audiences(t *testing.T) {
 	assert.Check(t, obj == nil, "foreign-audience token accepted on the jwksUrl path with audiences set")
 	assert.Error(t, err, msg_jwtAudienceNotAccepted)
 }
+
+func TestOIDCProviderVerifierGetOpenIdUrl(t *testing.T) {
+	testCases := []struct {
+		name     string
+		endpoint string
+		wantUrl  string
+		wantErr  string
+	}{
+		{name: "present", endpoint: `,"userinfo_endpoint":"http://idp/userinfo"`, wantUrl: "http://idp/userinfo"},
+		{name: "missing", endpoint: "", wantErr: "missing userinfo_endpoint in the openid connect configuration"},
+		{name: "null", endpoint: `,"userinfo_endpoint":null`, wantErr: "missing userinfo_endpoint in the openid connect configuration"},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var authServer *gohttptest.Server
+			authServer = gohttptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprintf(w, `{"issuer":%q%s}`, authServer.URL, tc.endpoint)
+			}))
+			defer authServer.Close()
+
+			evaluator := NewJWTAuthentication(NewOIDCProviderVerifier(context.TODO(), authServer.URL, "", 0, nil), nil, nil)
+			endpoint, err := evaluator.GetOpenIdUrl(context.TODO(), "userinfo_endpoint")
+
+			if tc.wantErr != "" {
+				assert.Error(t, err, tc.wantErr)
+				return
+			}
+			assert.NilError(t, err)
+			assert.Equal(t, endpoint.String(), tc.wantUrl)
+		})
+	}
+}

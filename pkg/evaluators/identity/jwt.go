@@ -3,6 +3,7 @@ package identity
 import (
 	gocontext "context"
 	"errors"
+	"fmt"
 	"net/url"
 	"slices"
 	"sync"
@@ -199,7 +200,12 @@ func (v *oidcProviderVerifier) GetOpenIdUrl(ctx gocontext.Context, claim string)
 		return nil, err
 	}
 
-	url, err := url.Parse(claims[claim].(string))
+	rawUrl, ok := claims[claim].(string)
+	if !ok {
+		return nil, fmt.Errorf("missing %s in the openid connect configuration", claim)
+	}
+
+	url, err := url.Parse(rawUrl)
 	if err != nil {
 		return nil, err
 	}

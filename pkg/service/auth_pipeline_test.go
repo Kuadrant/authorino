@@ -2,16 +2,22 @@ package service
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
 	gojson "encoding/json"
 	"fmt"
+	"net/http"
+	gohttptest "net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/kuadrant/authorino/pkg/auth"
 	mock_auth "github.com/kuadrant/authorino/pkg/auth/mocks"
 	"github.com/kuadrant/authorino/pkg/evaluators"
 	"github.com/kuadrant/authorino/pkg/evaluators/authorization"
 	"github.com/kuadrant/authorino/pkg/evaluators/identity"
+	"github.com/kuadrant/authorino/pkg/evaluators/metadata"
 	"github.com/kuadrant/authorino/pkg/expressions/cel"
 	"github.com/kuadrant/authorino/pkg/httptest"
 	"github.com/kuadrant/authorino/pkg/json"
@@ -20,9 +26,11 @@ import (
 
 	envoy_auth "github.com/envoyproxy/go-control-plane/envoy/service/auth/v3"
 	envoy_type_v3 "github.com/envoyproxy/go-control-plane/envoy/type/v3"
+	jose "github.com/go-jose/go-jose/v4"
 	"github.com/go-logr/logr"
 	"github.com/go-logr/logr/funcr"
 	"github.com/gogo/googleapis/google/rpc"
+	"github.com/golang-jwt/jwt/v5"
 	"go.uber.org/mock/gomock"
 	"gotest.tools/assert"
 )
@@ -717,6 +725,48 @@ func TestEvaluateToleratesFailingOptionalEvaluators(t *testing.T) {
 			assert.Equal(t, authResult.Code, rpc.OK)
 		})
 	}
+}
+
+// The userinfo endpoint is optional in the openid connect discovery, so a provider that does not
+// advertise one must be handled as an ordinary metadata error.
+func TestEvaluateToleratesMissingUserInfoEndpoint(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	assert.NilError(t, err)
+	jwks, err := gojson.Marshal(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{Key: key.Public(), KeyID: "key", Algorithm: "RS256", Use: "sig"}}})
+	assert.NilError(t, err)
+
+	var authServer *gohttptest.Server
+	authServer = gohttptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/jwks" {
+			_, _ = w.Write(jwks)
+			return
+		}
+		_, _ = fmt.Fprintf(w, `{"issuer":%q,"jwks_uri":"%s/jwks"}`, authServer.URL, authServer.URL)
+	}))
+	defer authServer.Close()
+
+	token := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{"iss": authServer.URL, "sub": "user", "exp": time.Now().Add(time.Hour).Unix()})
+	token.Header["kid"] = "key"
+	rawToken, err := token.SignedString(key)
+	assert.NilError(t, err)
+
+	request := envoy_auth.CheckRequest{}
+	_ = gojson.Unmarshal([]byte(rawRequest), &request)
+	request.Attributes.Request.Http.Headers["authorization"] = "Bearer " + rawToken
+
+	oidc := identity.NewJWTAuthentication(identity.NewOIDCProviderVerifier(context.TODO(), authServer.URL, "", 0, nil), auth.NewAuthCredential("", ""), nil)
+	userInfoStore := mock_auth.NewMockOpenIdConfigStore(gomock.NewController(t))
+	userInfoStore.EXPECT().GetOpenIdUrl(gomock.Any(), "issuer").DoAndReturn(oidc.GetOpenIdUrl)
+	userInfoStore.EXPECT().GetOpenIdUrl(gomock.Any(), "userinfo_endpoint").DoAndReturn(oidc.GetOpenIdUrl)
+	pipeline := newTestAuthPipeline(evaluators.AuthConfig{
+		IdentityConfigs: []auth.AuthConfigEvaluator{&evaluators.IdentityConfig{Name: "oidc", JWTAuthentication: oidc}},
+		MetadataConfigs: []auth.AuthConfigEvaluator{&evaluators.MetadataConfig{Name: "userinfo", UserInfo: metadata.NewUserInfo(userInfoStore, "")}},
+	}, &request)
+
+	authResult := pipeline.Evaluate()
+
+	assert.Equal(t, authResult.Code, rpc.OK)
 }
 
 // A panic while evaluating the top-level conditions of the authconfig (the request's own
