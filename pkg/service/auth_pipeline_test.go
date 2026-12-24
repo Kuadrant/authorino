@@ -756,9 +756,12 @@ func TestEvaluateToleratesMissingUserInfoEndpoint(t *testing.T) {
 	request.Attributes.Request.Http.Headers["authorization"] = "Bearer " + rawToken
 
 	oidc := identity.NewJWTAuthentication(identity.NewOIDCProviderVerifier(context.TODO(), authServer.URL, "", 0, nil), auth.NewAuthCredential("", ""), nil)
+	userInfoStore := mock_auth.NewMockOpenIdConfigStore(gomock.NewController(t))
+	userInfoStore.EXPECT().GetOpenIdUrl(gomock.Any(), "issuer").DoAndReturn(oidc.GetOpenIdUrl)
+	userInfoStore.EXPECT().GetOpenIdUrl(gomock.Any(), "userinfo_endpoint").DoAndReturn(oidc.GetOpenIdUrl)
 	pipeline := newTestAuthPipeline(evaluators.AuthConfig{
 		IdentityConfigs: []auth.AuthConfigEvaluator{&evaluators.IdentityConfig{Name: "oidc", JWTAuthentication: oidc}},
-		MetadataConfigs: []auth.AuthConfigEvaluator{&evaluators.MetadataConfig{Name: "userinfo", UserInfo: metadata.NewUserInfo(oidc, "")}},
+		MetadataConfigs: []auth.AuthConfigEvaluator{&evaluators.MetadataConfig{Name: "userinfo", UserInfo: metadata.NewUserInfo(userInfoStore, "")}},
 	}, &request)
 
 	authResult := pipeline.Evaluate()
